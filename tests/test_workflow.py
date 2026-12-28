@@ -297,14 +297,17 @@ def test_feature6_end_to_end_export_and_preview_and_config(tmp_path: Path) -> No
     assert res.backs_pdf.is_file()
     assert len(res.png_paths) == 4  # 2 fronts + 2 backs
     assert res.foil_sheet_numbers == [1]
-    assert res.foil_fronts_pdf is not None and res.foil_fronts_pdf.is_file()
-    assert res.standard_fronts_pdf is not None and res.standard_fronts_pdf.is_file()
-    assert res.foil_summary_txt is not None and res.foil_summary_txt.is_file()
     assert any("_FOIL_" in p.name for p in res.png_paths)
 
-    with fitz.open(str(res.foil_fronts_pdf)) as foil_doc, fitz.open(str(res.standard_fronts_pdf)) as std_doc:
-        assert len(foil_doc) == 1
-        assert len(std_doc) == 1
+    # Verify crisp black star was drawn in the white space left of Slot 1 on Sheet 1 (FOIL)
+    # and NOT drawn on Sheet 2 (non-FOIL)
+    cx = int(round((tpl.slots[1].x + tpl.slots[0].x) / 2.0))
+    cy = int(round(tpl.slots[0].y + tpl.slots[0].h / 2.0))
+    front_p1_png = next(p for p in res.png_paths if p.name.startswith("front_page_01"))
+    front_p2_png = next(p for p in res.png_paths if p.name.startswith("front_page_02"))
+    with Image.open(front_p1_png) as im1, Image.open(front_p2_png) as im2:
+        assert im1.getpixel((cx, cy)) == (0, 0, 0)
+        assert im2.getpixel((cx, cy)) == (255, 255, 255)
 
     # Verify exported PDFs are exact US Letter 2-page lossless 600 DPI PDFs
     with fitz.open(str(res.fronts_pdf)) as fdoc, fitz.open(str(res.backs_pdf)) as bdoc:

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 import fitz  # PyMuPDF
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .card_processor import (
     BackPlacement,
@@ -18,7 +18,7 @@ from .card_processor import (
     prepare_card_image,
 )
 from .config import AppConfig
-from .models import CardItem
+from .models import CardItem, DetectedSlot
 from .template_detector import LoadedTemplate
 
 MM_PER_INCH = 25.4
@@ -38,10 +38,7 @@ class ExportResult:
     trimmed_front_count: int
     trimmed_back_count: int
     png_paths: list[Path]
-    foil_sheet_numbers: list[int]  # 1-based sheet numbers marked FOIL
-    foil_fronts_pdf: Optional[Path] = None
-    standard_fronts_pdf: Optional[Path] = None
-    foil_summary_txt: Optional[Path] = None
+    foil_sheet_numbers: list[int]  # 1-based sheet numbers marked with a FOIL star
 
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -62,13 +59,47 @@ def chunk_deck_into_sheets(cards: Sequence[CardItem]) -> list[list[Optional[Card
     return sheets
 
 
+def draw_foil_star_in_whitespace(
+    canvas: Image.Image,
+    slots: Sequence[DetectedSlot],
+    scale: float = 1.0,
+) -> None:
+    """Draw a crisp 5-point star in the open white void to the left of the top sideways card.
+
+    This spot sits ~1 inch away from the top-left Cricut corner sensor mark and well clear
+    of all 7 card cut boxes, so it never interferes with Print Then Cut scanning.
+    """
+    if len(slots) < 2:
+        return
+    top_slot = slots[0]       # Top sideways card (centered)
+    mid_left = slots[1]       # Middle row leftmost card
+
+    # Center of the open white void above mid_left and to the left of top_slot
+    cx = int(round(((mid_left.x + top_slot.x) / 2.0) * scale))
+    cy = int(round((top_slot.y + top_slot.h / 2.0) * scale))
+
+    outer_r = max(12.0, min(top_slot.w, top_slot.h) * 0.11 * scale)
+    inner_r = outer_r * 0.42
+
+    pts: list[tuple[float, float]] = []
+    for i in range(10):
+        angle = math.radians(-90 + i * 36)
+        r = outer_r if i % 2 == 0 else inner_r
+        pts.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+
+    draw = ImageDraw.Draw(canvas)
+    draw.polygon(pts, fill=(0, 0, 0))
+
+
 def compose_front_sheet(
     template: LoadedTemplate,
     sheet_cards: Sequence[Optional[CardItem]],
     config: AppConfig,
+    is_foil: bool = False,
 ) -> tuple[Image.Image, int, int]:
     """Composite one 600 DPI front sheet with Cricut's 4 corner marks preserved.
 
+    If is_foil is True, prints a crisp 5-point star in the open white space left of Slot 1.
     Returns (sheet_image, cards_placed, trimmed_count).
     """
     canvas = template.marks_overlay.copy()
@@ -92,6 +123,9 @@ def compose_front_sheet(
         placed += 1
         if was_trimmed:
             trimmed += 1
+
+    if is_foil:
+        draw_foil_star_in_whitespace(canvas, template.slots, scale=1.0)
 
     return canvas, placed, trimmed
 
@@ -210,7 +244,10 @@ def export_deck_pdfs(
     progress_cb: Optional[ProgressCallback] = None,
     foil_sheets: Optional[set[int]] = None,
 ) -> ExportResult:
-    """Export lossless 600 DPI fronts_600dpi.pdf and backs_600dpi.pdf (plus optional PNGs & foil splits)."""
+    """Export lossless 600 DPI fronts_600dpi.pdf and backs_600dpi.pdf (plus optional PNGs).
+
+    Any sheet index in foil_sheets gets a crisp star printed in the white space left of Slot 1.
+    """
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -218,23 +255,17 @@ def export_deck_pdfs(
     num_sheets = len(sheets)
     valid_foil_indices = sorted(i for i in (foil_sheets or set()) if 0 <= i < num_sheets)
     foil_set = set(valid_foil_indices)
-    has_foil = len(foil_set) > 0
 
     total_steps = num_sheets * 2 + 2
     step = 0
 
     fronts_doc = fitz.open()
     backs_doc = fitz.open()
-    foil_fronts_doc = fitz.open() if has_foil else None
-    std_fronts_doc = fitz.open() if has_foil else None
 
     png_paths: list[Path] = []
     total_placed = 0
     total_trimmed_fronts = 0
     total_trimmed_backs = 0
-    foil_fronts_pdf: Optional[Path] = None
-    standard_fronts_pdf: Optional[Path] = None
-    foil_summary_txt: Optional[Path] = None
 
     try:
         for zero_idx, sheet_cards in enumerate(sheets):
@@ -243,18 +274,15 @@ def export_deck_pdfs(
             foil_tag = "_FOIL" if is_foil else ""
 
             if progress_cb:
-                label = " [FOIL]" if is_foil else ""
+                label = " [★ FOIL]" if is_foil else ""
                 progress_cb(step, total_steps, f"Rendering Front Sheet {sheet_num}/{num_sheets}{label} at 600 DPI...")
-            front_img, placed, trimmed_f = compose_front_sheet(template, sheet_cards, config)
+            front_img, placed, trimmed_f = compose_front_sheet(
+                template, sheet_cards, config, is_foil=is_foil
+            )
             total_placed += placed
             total_trimmed_fronts += trimmed_f
             front_png = _encode_png_bytes(front_img)
             _append_lossless_png_stream(fronts_doc, front_png)
-            if has_foil:
-                if is_foil and foil_fronts_doc is not None:
-                    _append_lossless_png_stream(foil_fronts_doc, front_png)
-                elif not is_foil and std_fronts_doc is not None:
-                    _append_lossless_png_stream(std_fronts_doc, front_png)
             if config.export_pngs:
                 p = out_dir / f"front_page_{sheet_num:02d}{foil_tag}_600dpi.png"
                 front_img.save(p, format="PNG", dpi=(template.dpi, template.dpi))
@@ -286,33 +314,11 @@ def export_deck_pdfs(
         backs_doc.save(str(backs_pdf), deflate=True)
         step += 1
 
-        if has_foil:
-            if foil_fronts_doc is not None and len(foil_fronts_doc) > 0:
-                foil_fronts_pdf = out_dir / "fronts_foil_600dpi.pdf"
-                foil_fronts_doc.save(str(foil_fronts_pdf), deflate=True)
-            if std_fronts_doc is not None and len(std_fronts_doc) > 0:
-                standard_fronts_pdf = out_dir / "fronts_standard_600dpi.pdf"
-                std_fronts_doc.save(str(standard_fronts_pdf), deflate=True)
-
-            lines = ["FOIL SHEETS SUMMARY", "===================", ""]
-            for fi in valid_foil_indices:
-                lines.append(f"Sheet {fi + 1} (FOIL):")
-                for slot_i, card in enumerate(sheets[fi], start=1):
-                    name = card.display_name if (card and not card.is_empty) else "(Empty Slot)"
-                    lines.append(f"  Slot {slot_i}: {name}")
-                lines.append("")
-            foil_summary_txt = out_dir / "foil_sheets_summary.txt"
-            foil_summary_txt.write_text("\n".join(lines), encoding="utf-8")
-
         if progress_cb:
             progress_cb(total_steps, total_steps, "Export complete!")
     finally:
         fronts_doc.close()
         backs_doc.close()
-        if foil_fronts_doc is not None:
-            foil_fronts_doc.close()
-        if std_fronts_doc is not None:
-            std_fronts_doc.close()
 
     return ExportResult(
         fronts_pdf=fronts_pdf,
@@ -323,7 +329,4 @@ def export_deck_pdfs(
         trimmed_back_count=total_trimmed_backs,
         png_paths=png_paths,
         foil_sheet_numbers=[i + 1 for i in valid_foil_indices],
-        foil_fronts_pdf=foil_fronts_pdf,
-        standard_fronts_pdf=standard_fronts_pdf,
-        foil_summary_txt=foil_summary_txt,
     )

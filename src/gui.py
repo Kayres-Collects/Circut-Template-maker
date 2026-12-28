@@ -428,10 +428,14 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.preview_canvas.bind("<Button-1>", self._on_canvas_left_click)
         self.preview_canvas.bind("<Button-3>", self._on_canvas_right_click)
         self.preview_canvas.bind("<Configure>", self._on_canvas_resize)
+        self.preview_canvas.bind("<MouseWheel>", self._on_canvas_mousewheel)
+        self.preview_canvas.bind("<Button-4>", lambda _e: self._on_prev_sheet())
+        self.preview_canvas.bind("<Button-5>", lambda _e: self._on_next_sheet())
 
         self._preview_origin_x = 0
         self._preview_origin_y = 0
         self._resize_after_id: Optional[str] = None
+        self._last_wheel_time: float = 0.0
 
         # Context menu for right-clicking a card on the preview
         self.slot_menu = tk.Menu(self, tearoff=0)
@@ -1214,6 +1218,20 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             self._update_foil_status_ui()
             self.refresh_preview()
 
+    def _on_canvas_mousewheel(self, event: tk.Event) -> None:
+        """Scroll mouse wheel over the sheet preview to flip between sheets."""
+        import time
+
+        now = time.monotonic()
+        if now - self._last_wheel_time < 0.06:
+            return
+        self._last_wheel_time = now
+        delta = getattr(event, "delta", 0)
+        if delta < 0:
+            self._on_next_sheet()
+        elif delta > 0:
+            self._on_prev_sheet()
+
     def _on_toggle_side(self, val: str) -> None:
         self.preview_side = "back" if val == "Back View" else "front"
         self.refresh_preview()
@@ -1692,13 +1710,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         foil_note = ""
         if res.foil_sheet_numbers:
             nums = ", ".join(str(n) for n in res.foil_sheet_numbers)
-            foil_note = f"\n★ FOIL Sheets: {nums}"
-            if res.foil_fronts_pdf:
-                foil_note += f"\n   Foil Fronts PDF: {res.foil_fronts_pdf.name}"
-            if res.standard_fronts_pdf:
-                foil_note += f"\n   Standard Fronts PDF: {res.standard_fronts_pdf.name}"
-            if res.foil_summary_txt:
-                foil_note += f"\n   Foil List: {res.foil_summary_txt.name}"
+            foil_note = f"\n★ FOIL Star printed on Sheet(s): {nums}"
 
         messagebox.showinfo(
             "600 DPI Export Complete",

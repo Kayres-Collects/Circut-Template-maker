@@ -335,6 +335,12 @@ def render_sheet_preview(
                 draw.rounded_rectangle([tx0, ty0, tx1, ty1], radius=3, fill=(16, 145, 110))
                 draw.text(((tx0 + tx1) // 2, (ty0 + ty1) // 2), "TRIM", fill=(255, 255, 255), font=badge_font, anchor="mm")
 
+    # Draw the exact printed 5-point star in the white space on Front View when marked FOIL
+    if is_foil and side == "front":
+        from .pdf_exporter import draw_foil_star_in_whitespace
+
+        draw_foil_star_in_whitespace(canvas, slots, scale=scale)
+
     # Preview-only FOIL banner at top center (does not print onto exported PDFs)
     if is_foil:
         banner_w = 136
