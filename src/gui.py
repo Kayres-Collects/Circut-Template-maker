@@ -170,6 +170,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.preview_side: PreviewSide = "front"
         self.selected_coords: set[SlotCoord] = set()
         self.primary_coord: Optional[SlotCoord] = None
+        self.multi_select_mode: bool = False
         self.thumb_cache = ThumbnailCache()
         self._is_exporting = False
 
@@ -187,8 +188,8 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         # Image & lightweight row caches
         self._default_back_ctk_img: Optional[ctk.CTkImage] = None
-        self._insp_front_ctk_img: Optional[ctk.CTkImage] = None
-        self._insp_back_ctk_img: Optional[ctk.CTkImage] = None
+        self._insp_front_photo: Optional[ImageTk.PhotoImage] = None
+        self._insp_back_photo: Optional[ImageTk.PhotoImage] = None
         self._mini_thumb_cache: dict[str, ImageTk.PhotoImage] = {}
         self._list_rows: dict[SlotCoord, tuple[tk.Frame, tk.Label, tk.Label, tk.Button, tk.Button]] = {}
 
@@ -201,6 +202,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.bind("<Control-Up>", lambda _e: self._on_move_selected(-1))
         self.bind("<Control-Down>", lambda _e: self._on_move_selected(1))
         self.bind("<Escape>", lambda _e: self._on_clear_selection())
+        self.bind("<Delete>", self._on_delete_key)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -404,20 +406,31 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.lbl_sheet_info = ctk.CTkLabel(
             left_nav, text="1 Sheet", font=ctk.CTkFont(size=13, weight="bold")
         )
-        self.lbl_sheet_info.pack(side="left", padx=(4, 10))
+        self.lbl_sheet_info.pack(side="left", padx=(4, 8))
+
+        self.btn_multi_mode = ctk.CTkButton(
+            left_nav,
+            text="☐ Multi-Select",
+            width=104,
+            height=28,
+            fg_color="gray32",
+            hover_color="#0284c7",
+            command=self._on_toggle_multi_select_mode,
+        )
+        self.btn_multi_mode.pack(side="left", padx=(0, 6))
 
         self.lbl_sel_info = ctk.CTkLabel(
             left_nav,
-            text="0 selected",
-            font=ctk.CTkFont(size=12),
+            text="0 sel",
+            font=ctk.CTkFont(size=12, weight="bold"),
             text_color="gray70",
         )
-        self.lbl_sel_info.pack(side="left", padx=(0, 8))
+        self.lbl_sel_info.pack(side="left", padx=(0, 6))
 
         self.btn_to_new_sheet = ctk.CTkButton(
             left_nav,
             text="→ New Sheet",
-            width=96,
+            width=90,
             height=28,
             fg_color="#2563eb",
             hover_color="#1d4ed8",
@@ -427,8 +440,8 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         self.btn_to_foil_sheet = ctk.CTkButton(
             left_nav,
-            text="★ New FOIL Sheet",
-            width=124,
+            text="★ FOIL Sheet",
+            width=98,
             height=28,
             fg_color="#ca8a04",
             hover_color="#a16207",
@@ -438,14 +451,36 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         self.btn_pair_sheet = ctk.CTkButton(
             left_nav,
-            text="→ Pair into Sheet #...",
-            width=136,
+            text="→ Sheet #...",
+            width=86,
             height=28,
             fg_color="gray32",
             hover_color="gray24",
             command=self._on_pair_selected_to_sheet,
         )
         self.btn_pair_sheet.pack(side="left", padx=2)
+
+        self.btn_delete_selected = ctk.CTkButton(
+            left_nav,
+            text="Delete Selected",
+            width=106,
+            height=28,
+            fg_color="#991b1b",
+            hover_color="#b91c1c",
+            command=self._on_remove_selected,
+        )
+        self.btn_delete_selected.pack(side="left", padx=(4, 2))
+
+        self.btn_clear_sel = ctk.CTkButton(
+            left_nav,
+            text="✕",
+            width=26,
+            height=28,
+            fg_color="gray32",
+            hover_color="gray24",
+            command=self._on_clear_selection,
+        )
+        self.btn_clear_sel.pack(side="left", padx=(2, 0))
 
         self.seg_side = ctk.CTkSegmentedButton(
             nav,
@@ -546,10 +581,11 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         f_col = ctk.CTkFrame(thumbs, fg_color="transparent")
         f_col.grid(row=0, column=0, padx=4)
         ctk.CTkLabel(f_col, text="Front", font=ctk.CTkFont(size=11, weight="bold")).pack()
-        self.lbl_insp_front = ctk.CTkLabel(
-            f_col, text="—", width=115, height=160, fg_color="gray20", corner_radius=6
-        )
-        self.lbl_insp_front.pack(pady=(2, 0))
+        f_box = tk.Frame(f_col, width=115, height=160, bg="#26262b", bd=0, highlightthickness=1, highlightbackground="#3f3f46")
+        f_box.pack(pady=(2, 0))
+        f_box.pack_propagate(False)
+        self.lbl_insp_front = tk.Label(f_box, text="—", bg="#26262b", fg="#9ca3af", bd=0)
+        self.lbl_insp_front.pack(fill="both", expand=True)
 
         b_col = ctk.CTkFrame(thumbs, fg_color="transparent")
         b_col.grid(row=0, column=1, padx=4)
@@ -557,10 +593,11 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             b_col, text="Back (Default)", font=ctk.CTkFont(size=11, weight="bold")
         )
         self.lbl_insp_back_hdr.pack()
-        self.lbl_insp_back = ctk.CTkLabel(
-            b_col, text="—", width=115, height=160, fg_color="gray20", corner_radius=6
-        )
-        self.lbl_insp_back.pack(pady=(2, 0))
+        b_box = tk.Frame(b_col, width=115, height=160, bg="#26262b", bd=0, highlightthickness=1, highlightbackground="#3f3f46")
+        b_box.pack(pady=(2, 0))
+        b_box.pack_propagate(False)
+        self.lbl_insp_back = tk.Label(b_box, text="—", bg="#26262b", fg="#9ca3af", bd=0)
+        self.lbl_insp_back.pack(fill="both", expand=True)
 
         self.lbl_insp_meta = ctk.CTkLabel(
             insp, text="", font=ctk.CTkFont(size=11), text_color="gray70", justify="left"
@@ -1079,6 +1116,29 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             self._scroll_to_sheet(s_idx)
         self._draw_selection_overlays()
 
+    def _on_toggle_multi_select_mode(self) -> None:
+        self.multi_select_mode = not self.multi_select_mode
+        if self.multi_select_mode:
+            self.btn_multi_mode.configure(
+                text="☑ Multi-Select",
+                fg_color="#0284c7",
+                hover_color="#0369a1",
+            )
+        else:
+            self.btn_multi_mode.configure(
+                text="☐ Multi-Select",
+                fg_color="gray32",
+                hover_color="#0284c7",
+            )
+
+    def _on_delete_key(self, _event: tk.Event) -> None:
+        # Don't intercept Delete when typing in an Entry widget
+        focused = self.focus_get()
+        if isinstance(focused, (tk.Entry, ctk.CTkEntry)):
+            return
+        if self.selected_coords:
+            self._on_remove_selected()
+
     def _update_selection_ui(self) -> None:
         # Prune any out-of-bounds coords
         self.selected_coords = {
@@ -1094,13 +1154,18 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         n = len(self.selected_coords)
         self.lbl_sel_info.configure(
-            text=f"{n} selected" if n != 1 else "1 selected",
+            text=f"{n} sel",
             text_color="#38bdf8" if n > 0 else "gray70",
         )
         state = "normal" if n > 0 else "disabled"
         self.btn_to_new_sheet.configure(state=state)
         self.btn_to_foil_sheet.configure(state=state)
         self.btn_pair_sheet.configure(state=state)
+        self.btn_delete_selected.configure(
+            state=state,
+            text=f"Delete ({n})" if n > 1 else "Delete Selected",
+        )
+        self.btn_clear_sel.configure(state=state)
 
     def _on_move_selected_to_new_sheet(self, is_foil: bool) -> None:
         if not self.selected_coords:
@@ -1275,10 +1340,23 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
     def _on_remove_selected(self) -> None:
         if not self.selected_coords:
             return
+        if len(self.selected_coords) > 1:
+            if not messagebox.askyesno(
+                "Delete Selected Cards",
+                f"Remove {len(self.selected_coords)} selected cards from the deck?",
+            ):
+                return
+        prev_sheet_count = self.deck.sheet_count
+        touched_sheets = {s for s, _sl in self.selected_coords}
         self.deck.remove_coords(self.selected_coords, compact_empty_sheets=True)
         self.selected_coords.clear()
         self.primary_coord = None
-        self.invalidate_all_sheet_previews()
+
+        if self.deck.sheet_count == prev_sheet_count:
+            # Fast in-place redraw of ONLY the affected sheet(s) — zero flicker, no disappearing pages!
+            self._invalidate_sheets(touched_sheets)
+        else:
+            self.invalidate_all_sheet_previews()
         self._refresh_all()
 
     # ------------------------------------------------------------------ Virtualized Smooth-Scroll Canvas
@@ -1365,17 +1443,30 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         total_h = max(1, SHEET_TOP_PAD + self.deck.sheet_count * self._block_height() + 24)
         target_y = max(0, self._sheet_top_y(sheet_idx) - 8)
         self.preview_canvas.yview_moveto(min(1.0, target_y / float(total_h)))
+        self.preview_canvas.update_idletasks()
         self._ensure_visible_sheets_rendered()
 
     def refresh_scroll_viewport(self) -> None:
         num_sheets = self.deck.sheet_count
         cw = max(320, self.preview_canvas.winfo_width())
+        ch = max(400, self.preview_canvas.winfo_height())
         self._sheet_origin_x = max(12, (cw - self._sheet_w) // 2)
         total_h = SHEET_TOP_PAD + num_sheets * self._block_height() + 24
         self.preview_canvas.configure(scrollregion=(0, 0, cw, total_h))
 
+        # Clamp scroll position if content shrank (e.g., after deleting a sheet)
+        if total_h <= ch:
+            self.preview_canvas.yview_moveto(0.0)
+        else:
+            first, last = self.preview_canvas.yview()
+            if first >= 1.0 or last > 1.0:
+                self.preview_canvas.yview_moveto(max(0.0, 1.0 - (ch / float(total_h))))
+
+        self.preview_canvas.update_idletasks()
         self.lbl_sheet_info.configure(text=f"{num_sheets} Sheet{'s' if num_sheets != 1 else ''}")
         self._ensure_visible_sheets_rendered()
+        # Safety pass after Tk settles scrollregion geometry so pages never vanish
+        self._schedule_visible_render()
 
     def _get_or_render_sheet(self, sheet_idx: int) -> tuple[ImageTk.PhotoImage, list[PreviewHitbox]]:
         sheet = self.deck.sheets[sheet_idx]
@@ -1577,7 +1668,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             card = self.deck.get_card(coord)
             if card is not None and not card.is_empty:
                 ctrl_held = bool(getattr(event, "state", 0) & 0x0004)
-                self._select_coord(coord, toggle_multi=ctrl_held, scroll_into_view=False)
+                self._select_coord(coord, toggle_multi=(ctrl_held or self.multi_select_mode), scroll_into_view=False)
 
     def _on_canvas_right_click(self, event: tk.Event) -> None:
         kind, payload = self._hit_test_canvas(event.x, event.y)
@@ -1789,7 +1880,8 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
             def _on_row_click(ev: tk.Event, c: SlotCoord = coord) -> None:
                 ctrl = bool(getattr(ev, "state", 0) & 0x0004)
-                self._select_coord(c, toggle_multi=ctrl, scroll_into_view=not ctrl)
+                multi = ctrl or self.multi_select_mode
+                self._select_coord(c, toggle_multi=multi, scroll_into_view=not multi)
 
             for w in (row, lbl_t, lbl_n):
                 w.bind("<Button-1>", _on_row_click)
@@ -1800,12 +1892,12 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         card = self.deck.get_card(self.primary_coord) if self.primary_coord else None
         if card is None or self.primary_coord is None:
             self.lbl_insp_title.configure(text="Click any card in the preview or list")
-            self.lbl_insp_front.configure(image=None, text="—")
-            self.lbl_insp_back.configure(image=None, text="—")
+            self.lbl_insp_front.configure(image="", text="—")
+            self.lbl_insp_back.configure(image="", text="—")
             self.lbl_insp_back_hdr.configure(text="Back (Default)")
             self.lbl_insp_meta.configure(text="")
-            self._insp_front_ctk_img = None
-            self._insp_back_ctk_img = None
+            self._insp_front_photo = None
+            self._insp_back_photo = None
             return
 
         s_idx, slot_idx = self.primary_coord
@@ -1814,13 +1906,18 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             text=f"Sheet {s_idx + 1} • Slot {slot_idx + 1}: {card.display_name}{extra}"
         )
 
+        # Front upright preview (native tk.Label + ImageTk.PhotoImage)
         if not card.is_empty and card.image_path and Path(card.image_path).is_file():
-            f_img = self.thumb_cache.get_upright(card.image_path, max_side=220)
+            f_img = self.thumb_cache.get_upright(card.image_path, max_side=240)
             if f_img is not None:
                 ft = f_img.copy()
-                ft.thumbnail((115, 160), Image.Resampling.BILINEAR)
-                self._insp_front_ctk_img = ctk.CTkImage(light_image=ft, dark_image=ft, size=ft.size)
-                self.lbl_insp_front.configure(image=self._insp_front_ctk_img, text="")
+                ft.thumbnail((111, 156), Image.Resampling.BILINEAR)
+                f_photo = ImageTk.PhotoImage(ft)
+                self.lbl_insp_front.configure(image=f_photo, text="")
+                self._insp_front_photo = f_photo
+            else:
+                self.lbl_insp_front.configure(image="", text="Error")
+                self._insp_front_photo = None
             try:
                 w, h = get_upright_dimensions(card.image_path)
                 ratio = w / float(h) if h else 0.0
@@ -1833,10 +1930,11 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             except Exception:
                 self.lbl_insp_meta.configure(text="")
         else:
-            self._insp_front_ctk_img = None
-            self.lbl_insp_front.configure(image=None, text="Empty")
+            self.lbl_insp_front.configure(image="", text="Empty")
+            self._insp_front_photo = None
             self.lbl_insp_meta.configure(text="")
 
+        # Back upright preview (native tk.Label + ImageTk.PhotoImage)
         if card.is_dfc and card.custom_back_path and Path(card.custom_back_path).is_file():
             self.lbl_insp_back_hdr.configure(text="Back (Custom DFC)")
             back_path = card.custom_back_path
@@ -1845,15 +1943,19 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             back_path = self.config.default_back_path
 
         if not card.is_empty and back_path and Path(back_path).is_file():
-            b_img = self.thumb_cache.get_upright(back_path, max_side=220)
+            b_img = self.thumb_cache.get_upright(back_path, max_side=240)
             if b_img is not None:
                 bt = b_img.copy()
-                bt.thumbnail((115, 160), Image.Resampling.BILINEAR)
-                self._insp_back_ctk_img = ctk.CTkImage(light_image=bt, dark_image=bt, size=bt.size)
-                self.lbl_insp_back.configure(image=self._insp_back_ctk_img, text="")
+                bt.thumbnail((111, 156), Image.Resampling.BILINEAR)
+                b_photo = ImageTk.PhotoImage(bt)
+                self.lbl_insp_back.configure(image=b_photo, text="")
+                self._insp_back_photo = b_photo
+            else:
+                self.lbl_insp_back.configure(image="", text="Error")
+                self._insp_back_photo = None
         else:
-            self._insp_back_ctk_img = None
-            self.lbl_insp_back.configure(image=None, text="No Back")
+            self.lbl_insp_back.configure(image="", text="No Back")
+            self._insp_back_photo = None
 
         rev_map = {"auto": "Auto", "force_trim": "Force Trim", "no_trim": "No Trim"}
         self.seg_card_bleed.set(rev_map.get(card.bleed_mode, "Auto"))
