@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+config.json
+output/
+*.pdf
+*.svg
+build/
+dist/
+*.spec
+release_bundle/
