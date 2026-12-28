@@ -1,4 +1,12 @@
-"""CustomTkinter Windows 11 Desktop GUI for Cricut Joy Xtra 600 DPI Proxy Studio."""
+"""CustomTkinter Windows 11 Desktop GUI for Cricut Joy Xtra 600 DPI Proxy Studio.
+
+Features:
+  - Proxxied-style smooth-scrolling virtualized multi-sheet preview canvas (lazy-renders
+    only visible sheets with LRU caching for 60 FPS scrolling on 100+ card Commander decks).
+  - Independent 7-slot DeckSheets supporting partial sheets, per-sheet FOIL star marking,
+    multi-select (Ctrl+Click) card pairing into existing sheets, and one-click Move to New / FOIL Sheet.
+  - Lightweight native Tk upright deck list with O(1) instant selection highlighting.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +16,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from collections import OrderedDict
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
 from typing import Optional
@@ -26,14 +35,21 @@ except ImportError:
 
 from .card_processor import get_upright_dimensions, load_upright_rgb, will_card_be_trimmed
 from .config import AppConfig, get_app_base_dir
-from .models import BleedMode, CardItem
-from .pdf_exporter import CARDS_PER_SHEET, ExportResult, chunk_deck_into_sheets, export_deck_pdfs
+from .deck_manager import DeckManager, SlotCoord
+from .models import CARDS_PER_SHEET, BleedMode, CardItem, DeckSheet
+from .pdf_exporter import ExportResult, export_sheets_pdfs
 from .pdf_importer import PdfImportResult, extract_cards_from_pdf
 from .preview_renderer import PreviewHitbox, PreviewSide, ThumbnailCache, render_sheet_preview
 from .svg_generator import generate_master_svg
-from .template_detector import LoadedTemplate, TemplateDetectionError, load_cricut_template
+from .template_detector import LoadedTemplate, load_cricut_template
 
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+# Virtualized continuous-scroll sheet layout constants
+SHEET_TOP_PAD = 14
+SHEET_HEADER_H = 34
+SHEET_GAP = 24
+MAX_CACHED_SHEET_PHOTOS = 24
 
 
 def _natural_sort_key(path: Path) -> list[object]:
@@ -98,9 +114,7 @@ class SvgSettingsDialog(ctk.CTkToplevel):
 
         btns = ctk.CTkFrame(frame, fg_color="transparent")
         btns.pack(fill="x", side="bottom")
-        ctk.CTkButton(btns, text="Reset Defaults", fg_color="gray40", command=self._reset).pack(
-            side="left"
-        )
+        ctk.CTkButton(btns, text="Reset Defaults", fg_color="gray40", command=self._reset).pack(side="left")
         ctk.CTkButton(btns, text="Save", command=self._save).pack(side="right")
 
     def _reset(self) -> None:
@@ -123,7 +137,8 @@ class SvgSettingsDialog(ctk.CTkToplevel):
         self.parent_app.config.card_height_mm = h
         self.parent_app.config.card_gap_mm = gap
         self.parent_app.config.save()
-        self.parent_app.refresh_preview()
+        self.parent_app.invalidate_all_sheet_previews()
+        self.parent_app.refresh_scroll_viewport()
         self.destroy()
 
 
@@ -147,42 +162,48 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         self.config = AppConfig.load()
         self.title("Cricut Joy Xtra 600 DPI Proxy Studio")
-        self.geometry(self.config.window_geometry or "1440x900")
-        self.minsize(1180, 740)
+        self.geometry(self.config.window_geometry or "1480x920")
+        self.minsize(1200, 740)
 
         self.template: Optional[LoadedTemplate] = None
-        self.cards: list[CardItem] = []
-        self.foil_sheets: set[int] = set()  # 0-based sheet indices marked as FOIL
-        self.current_sheet_idx: int = 0
+        self.deck = DeckManager()
         self.preview_side: PreviewSide = "front"
-        self.selected_global_idx: Optional[int] = None
-        self.current_hitboxes: list[PreviewHitbox] = []
+        self.selected_coords: set[SlotCoord] = set()
+        self.primary_coord: Optional[SlotCoord] = None
         self.thumb_cache = ThumbnailCache()
         self._is_exporting = False
 
-        # Performance caches for instant selection & card reordering
-        self._preview_tk_img: Optional[ImageTk.PhotoImage] = None
-        self._last_preview_key: Optional[tuple] = None
+        # Virtualized smooth-scrolling canvas state
+        self._sheet_h: int = 680
+        self._sheet_w: int = int(round(680 * (8.5 / 11.0)))
+        self._sheet_origin_x: int = 20
+        self._rendered_canvas_sheets: set[int] = set()
+        # LRU cache: sheet_uid -> (cache_key, PhotoImage, hitboxes)
+        self._sheet_photo_cache: OrderedDict[str, tuple[tuple, ImageTk.PhotoImage, list[PreviewHitbox]]] = OrderedDict()
+        self._visible_hitboxes: dict[int, list[PreviewHitbox]] = {}
+        self._header_buttons: dict[int, tuple[tuple[int, int, int, int], Optional[tuple[int, int, int, int]]]] = {}
+        self._resize_after_id: Optional[str] = None
+        self._scroll_render_after_id: Optional[str] = None
+
+        # Image & lightweight row caches
         self._default_back_ctk_img: Optional[ctk.CTkImage] = None
         self._insp_front_ctk_img: Optional[ctk.CTkImage] = None
         self._insp_back_ctk_img: Optional[ctk.CTkImage] = None
         self._mini_thumb_cache: dict[str, ImageTk.PhotoImage] = {}
-        self._list_rows: list[tuple[tk.Frame, tk.Label, tk.Label, tk.Button, tk.Button]] = []
+        self._list_rows: dict[SlotCoord, tuple[tk.Frame, tk.Label, tk.Label, tk.Button, tk.Button]] = {}
 
         self._build_ui()
         self._sync_settings_to_ui()
         self._update_default_back_thumb()
         self._refresh_all()
 
-        # Fast keyboard shortcuts for sheet paging and card reordering
-        self.bind("<Prior>", lambda _e: self._on_prev_sheet())
-        self.bind("<Next>", lambda _e: self._on_next_sheet())
+        # Keyboard shortcuts
         self.bind("<Control-Up>", lambda _e: self._on_move_selected(-1))
         self.bind("<Control-Down>", lambda _e: self._on_move_selected(1))
+        self.bind("<Escape>", lambda _e: self._on_clear_selection())
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Auto-load saved Cricut template PDF if present
         if self.config.template_pdf_path and Path(self.config.template_pdf_path).is_file():
             self._load_template_async(self.config.template_pdf_path, silent_error=True)
 
@@ -190,7 +211,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
     def _build_ui(self) -> None:
         self.grid_rowconfigure(1, weight=1)
         self.grid_columnconfigure(0, weight=0)  # Left sidebar
-        self.grid_columnconfigure(1, weight=1)  # Center preview
+        self.grid_columnconfigure(1, weight=1)  # Center smooth-scroll preview
         self.grid_columnconfigure(2, weight=0)  # Right inspector & export
 
         self._build_topbar()
@@ -199,7 +220,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self._build_right_panel()
 
     def _build_topbar(self) -> None:
-        bar = ctk.CTkFrame(self, height=58, corner_radius=0)
+        bar = ctk.CTkFrame(self, height=56, corner_radius=0)
         bar.grid(row=0, column=0, columnspan=3, sticky="ew")
         bar.grid_columnconfigure(1, weight=1)
 
@@ -224,11 +245,11 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             pady=4,
             font=ctk.CTkFont(size=12, weight="bold"),
         )
-        self.lbl_template_status.pack(side="left", padx=(6, 8))
+        self.lbl_template_status.pack(side="left", padx=(4, 8))
 
         self.lbl_trim_count = ctk.CTkLabel(
             status_box,
-            text="Auto-Trimmed: 0 cards",
+            text="Auto-Trimmed: 0",
             fg_color=("#0f766e", "#115e59"),
             text_color="white",
             corner_radius=6,
@@ -279,7 +300,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         ).pack(side="left", padx=(4, 0))
 
     def _build_left_sidebar(self) -> None:
-        left = ctk.CTkFrame(self, width=300, corner_radius=0)
+        left = ctk.CTkFrame(self, width=305, corner_radius=0)
         left.grid(row=1, column=0, sticky="nsew", padx=(0, 2), pady=(2, 0))
         left.grid_propagate(False)
         left.grid_rowconfigure(3, weight=1)
@@ -287,12 +308,12 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         # Deck action buttons
         deck_ctrl = ctk.CTkFrame(left, fg_color="transparent")
-        deck_ctrl.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+        deck_ctrl.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
         deck_ctrl.grid_columnconfigure((0, 1), weight=1)
 
         ctk.CTkButton(
             deck_ctrl, text="Load Card Folder...", command=self._on_load_folder
-        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 5))
 
         self.btn_import_pdf = ctk.CTkButton(
             deck_ctrl,
@@ -301,15 +322,24 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             hover_color="#6d28d9",
             command=self._on_import_cards_pdf,
         )
-        self.btn_import_pdf.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        self.btn_import_pdf.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 5))
 
         ctk.CTkButton(
-            deck_ctrl, text="+ Add Images", fg_color="gray32", command=self._on_add_images
-        ).grid(row=2, column=0, sticky="ew", padx=(0, 3))
+            deck_ctrl, text="+ Add Images", height=28, fg_color="gray32", command=self._on_add_images
+        ).grid(row=2, column=0, sticky="ew", padx=(0, 3), pady=(0, 5))
 
         ctk.CTkButton(
-            deck_ctrl, text="+ Empty Slot", fg_color="gray32", command=self._on_add_empty_slot
-        ).grid(row=2, column=1, sticky="ew", padx=(3, 0))
+            deck_ctrl, text="+ New Sheet", height=28, fg_color="gray32", command=lambda: self._on_add_sheet(False)
+        ).grid(row=2, column=1, sticky="ew", padx=(3, 0), pady=(0, 5))
+
+        ctk.CTkButton(
+            deck_ctrl,
+            text="+ New FOIL Sheet ★",
+            height=28,
+            fg_color="#a16207",
+            hover_color="#ca8a04",
+            command=lambda: self._on_add_sheet(True),
+        ).grid(row=3, column=0, columnspan=2, sticky="ew")
 
         # Default Card Back panel
         back_box = ctk.CTkFrame(left, corner_radius=8)
@@ -317,52 +347,44 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         back_box.grid_columnconfigure(1, weight=1)
 
         self.lbl_default_back_thumb = ctk.CTkLabel(
-            back_box, text="No\nBack", width=46, height=64, fg_color="gray22", corner_radius=4
+            back_box, text="No\nBack", width=44, height=60, fg_color="gray22", corner_radius=4
         )
-        self.lbl_default_back_thumb.grid(row=0, column=0, rowspan=2, padx=8, pady=8)
+        self.lbl_default_back_thumb.grid(row=0, column=0, rowspan=2, padx=8, pady=6)
 
         ctk.CTkLabel(
             back_box, text="Default Upright Card Back", font=ctk.CTkFont(size=12, weight="bold")
-        ).grid(row=0, column=1, sticky="sw", padx=(0, 8), pady=(8, 0))
+        ).grid(row=0, column=1, sticky="sw", padx=(0, 8), pady=(6, 0))
 
         self.lbl_default_back_name = ctk.CTkLabel(
-            back_box,
-            text="Not selected",
-            font=ctk.CTkFont(size=11),
-            text_color="gray70",
-            anchor="w",
+            back_box, text="Not selected", font=ctk.CTkFont(size=11), text_color="gray70", anchor="w"
         )
         self.lbl_default_back_name.grid(row=1, column=1, sticky="nw", padx=(0, 8))
 
         ctk.CTkButton(
-            back_box,
-            text="Pick Default Back...",
-            height=26,
-            fg_color="gray35",
-            command=self._on_pick_default_back,
-        ).grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8))
+            back_box, text="Pick Default Back...", height=24, fg_color="gray35", command=self._on_pick_default_back
+        ).grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
 
         # Deck List Header
         hdr = ctk.CTkFrame(left, fg_color="transparent")
-        hdr.grid(row=2, column=0, sticky="ew", padx=12, pady=(6, 2))
+        hdr.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 2))
         self.lbl_deck_summary = ctk.CTkLabel(
-            hdr, text="Deck Cards (0)", font=ctk.CTkFont(size=13, weight="bold")
+            hdr, text="Deck: 0 cards", font=ctk.CTkFont(size=12, weight="bold")
         )
         self.lbl_deck_summary.pack(side="left")
 
         ctk.CTkButton(
             hdr,
             text="Clear All",
-            width=66,
-            height=24,
+            width=64,
+            height=22,
             fg_color="#7f1d1d",
             hover_color="#991b1b",
             command=self._on_clear_deck,
         ).pack(side="right")
 
-        # Scrollable Upright Card List
+        # Scrollable Upright Card List (lightweight native Tk rows)
         self.card_list_frame = ctk.CTkScrollableFrame(left, corner_radius=8)
-        self.card_list_frame.grid(row=3, column=0, sticky="nsew", padx=12, pady=(4, 12))
+        self.card_list_frame.grid(row=3, column=0, sticky="nsew", padx=12, pady=(2, 10))
         self.card_list_frame.grid_columnconfigure(0, weight=1)
 
     def _build_center_preview(self) -> None:
@@ -371,38 +393,59 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         center.grid_rowconfigure(1, weight=1)
         center.grid_columnconfigure(0, weight=1)
 
-        # Navigation & Front/Back Toggle Bar
+        # Top Action & Multi-Select Bar above Smooth-Scroll Canvas
         nav = ctk.CTkFrame(center, height=44)
-        nav.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        nav.grid(row=0, column=0, sticky="ew", pady=(0, 6))
         nav.grid_columnconfigure(1, weight=1)
 
-        pager = ctk.CTkFrame(nav, fg_color="transparent")
-        pager.grid(row=0, column=0, padx=10, pady=6, sticky="w")
-
-        self.btn_prev_sheet = ctk.CTkButton(
-            pager, text="◀ Prev", width=72, command=self._on_prev_sheet
-        )
-        self.btn_prev_sheet.pack(side="left", padx=(0, 8))
+        left_nav = ctk.CTkFrame(nav, fg_color="transparent")
+        left_nav.grid(row=0, column=0, padx=8, pady=6, sticky="w")
 
         self.lbl_sheet_info = ctk.CTkLabel(
-            pager, text="Sheet 1 of 1", font=ctk.CTkFont(size=13, weight="bold")
+            left_nav, text="1 Sheet", font=ctk.CTkFont(size=13, weight="bold")
         )
-        self.lbl_sheet_info.pack(side="left", padx=4)
+        self.lbl_sheet_info.pack(side="left", padx=(4, 10))
 
-        self.btn_next_sheet = ctk.CTkButton(
-            pager, text="Next ▶", width=72, command=self._on_next_sheet
+        self.lbl_sel_info = ctk.CTkLabel(
+            left_nav,
+            text="0 selected",
+            font=ctk.CTkFont(size=12),
+            text_color="gray70",
         )
-        self.btn_next_sheet.pack(side="left", padx=(8, 12))
+        self.lbl_sel_info.pack(side="left", padx=(0, 8))
 
-        self.btn_toggle_foil = ctk.CTkButton(
-            pager,
-            text="☆ Mark Sheet as FOIL",
-            width=150,
-            fg_color="gray32",
+        self.btn_to_new_sheet = ctk.CTkButton(
+            left_nav,
+            text="→ New Sheet",
+            width=96,
+            height=28,
+            fg_color="#2563eb",
+            hover_color="#1d4ed8",
+            command=lambda: self._on_move_selected_to_new_sheet(is_foil=False),
+        )
+        self.btn_to_new_sheet.pack(side="left", padx=2)
+
+        self.btn_to_foil_sheet = ctk.CTkButton(
+            left_nav,
+            text="★ New FOIL Sheet",
+            width=124,
+            height=28,
+            fg_color="#ca8a04",
             hover_color="#a16207",
-            command=self._on_toggle_current_sheet_foil,
+            command=lambda: self._on_move_selected_to_new_sheet(is_foil=True),
         )
-        self.btn_toggle_foil.pack(side="left")
+        self.btn_to_foil_sheet.pack(side="left", padx=2)
+
+        self.btn_pair_sheet = ctk.CTkButton(
+            left_nav,
+            text="→ Pair into Sheet #...",
+            width=136,
+            height=28,
+            fg_color="gray32",
+            hover_color="gray24",
+            command=self._on_pair_selected_to_sheet,
+        )
+        self.btn_pair_sheet.pack(side="left", padx=2)
 
         self.seg_side = ctk.CTkSegmentedButton(
             nav,
@@ -412,58 +455,67 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.seg_side.set("Front View")
         self.seg_side.grid(row=0, column=2, padx=10, pady=6, sticky="e")
 
-        # Interactive Sheet Canvas
-        canvas_wrap = ctk.CTkFrame(center, corner_radius=10, fg_color=("#e5e7eb", "#18181b"))
+        # Virtualized Smooth-Scrolling Continuous Sheet Canvas
+        canvas_wrap = ctk.CTkFrame(center, corner_radius=10, fg_color="#141418")
         canvas_wrap.grid(row=1, column=0, sticky="nsew")
         canvas_wrap.grid_rowconfigure(0, weight=1)
         canvas_wrap.grid_columnconfigure(0, weight=1)
 
         self.preview_canvas = tk.Canvas(
             canvas_wrap,
-            bg="#18181b",
+            bg="#141418",
             highlightthickness=0,
+            yscrollincrement=20,
             cursor="hand2",
         )
-        self.preview_canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        self.preview_canvas.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=8)
+
+        self.preview_scrollbar = ctk.CTkScrollbar(
+            canvas_wrap,
+            orientation="vertical",
+            command=self._on_scrollbar_move,
+        )
+        self.preview_scrollbar.grid(row=0, column=1, sticky="ns", padx=(4, 6), pady=8)
+        self.preview_canvas.configure(yscrollcommand=self._on_canvas_yscroll_set)
+
         self.preview_canvas.bind("<Button-1>", self._on_canvas_left_click)
         self.preview_canvas.bind("<Button-3>", self._on_canvas_right_click)
         self.preview_canvas.bind("<Configure>", self._on_canvas_resize)
         self.preview_canvas.bind("<MouseWheel>", self._on_canvas_mousewheel)
-        self.preview_canvas.bind("<Button-4>", lambda _e: self._on_prev_sheet())
-        self.preview_canvas.bind("<Button-5>", lambda _e: self._on_next_sheet())
+        self.preview_canvas.bind("<Button-4>", lambda _e: self._smooth_scroll_units(-3))
+        self.preview_canvas.bind("<Button-5>", lambda _e: self._smooth_scroll_units(3))
 
-        self._preview_origin_x = 0
-        self._preview_origin_y = 0
-        self._resize_after_id: Optional[str] = None
-        self._last_wheel_time: float = 0.0
-
-        # Context menu for right-clicking a card on the preview
+        # Context menu for right-clicking a card
         self.slot_menu = tk.Menu(self, tearoff=0)
+        self.slot_menu.add_command(
+            label="Move Selected → Own New Sheet",
+            command=lambda: self._on_move_selected_to_new_sheet(is_foil=False),
+        )
+        self.slot_menu.add_command(
+            label="Move Selected → New FOIL Sheet ★",
+            command=lambda: self._on_move_selected_to_new_sheet(is_foil=True),
+        )
+        self.slot_menu.add_command(
+            label="Pair Selected → Existing Sheet #...",
+            command=self._on_pair_selected_to_sheet,
+        )
+        self.slot_menu.add_separator()
         self.slot_menu.add_command(label="Use Default Back", command=self._on_use_default_back)
         self.slot_menu.add_command(label="Assign Custom Back...", command=self._on_assign_custom_back)
         self.slot_menu.add_separator()
-        self.slot_menu.add_command(
-            label="Bleed: Auto (Global)", command=lambda: self._set_selected_bleed("auto")
-        )
-        self.slot_menu.add_command(
-            label="Bleed: Force Trim", command=lambda: self._set_selected_bleed("force_trim")
-        )
-        self.slot_menu.add_command(
-            label="Bleed: No Trim", command=lambda: self._set_selected_bleed("no_trim")
-        )
+        self.slot_menu.add_command(label="Bleed: Auto (Global)", command=lambda: self._set_selected_bleed("auto"))
+        self.slot_menu.add_command(label="Bleed: Force Trim", command=lambda: self._set_selected_bleed("force_trim"))
+        self.slot_menu.add_command(label="Bleed: No Trim", command=lambda: self._set_selected_bleed("no_trim"))
         self.slot_menu.add_separator()
         self.slot_menu.add_command(label="Duplicate Card", command=self._on_duplicate_selected)
         self.slot_menu.add_command(label="Move Earlier (Ctrl+↑)", command=lambda: self._on_move_selected(-1))
         self.slot_menu.add_command(label="Move Later (Ctrl+↓)", command=lambda: self._on_move_selected(1))
-        self.slot_menu.add_command(label="Move to Sheet #...", command=self._on_move_to_sheet)
         self.slot_menu.add_separator()
-        self.slot_menu.add_command(label="Clear Slot (Make Empty)", command=self._on_clear_selected_slot)
-        self.slot_menu.add_command(label="Remove Card", command=self._on_remove_selected)
+        self.slot_menu.add_command(label="Remove Selected Card(s)", command=self._on_remove_selected)
 
-        # Helpful hint below canvas
         ctk.CTkLabel(
             center,
-            text="Click any card to inspect or assign a double-sided back (DFC). Right-click for quick actions.",
+            text="Scroll smoothly through all sheets • Click to select • Ctrl+Click to multi-select cards & pair them onto any sheet or FOIL sheet.",
             font=ctk.CTkFont(size=11),
             text_color="gray65",
         ).grid(row=2, column=0, pady=(4, 0))
@@ -515,43 +567,32 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         )
         self.lbl_insp_meta.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 6))
 
-        # Double-sided back controls
         dfc_row = ctk.CTkFrame(insp, fg_color="transparent")
         dfc_row.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 6))
         dfc_row.grid_columnconfigure((0, 1), weight=1)
 
-        self.btn_use_default_back = ctk.CTkButton(
-            dfc_row,
-            text="Use Default Back",
-            height=28,
-            fg_color="gray35",
-            command=self._on_use_default_back,
-        )
-        self.btn_use_default_back.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        ctk.CTkButton(
+            dfc_row, text="Use Default Back", height=28, fg_color="gray35", command=self._on_use_default_back
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 3))
 
-        self.btn_assign_custom_back = ctk.CTkButton(
+        ctk.CTkButton(
             dfc_row,
             text="Assign Custom Back...",
             height=28,
             fg_color="#a21caf",
             hover_color="#86198f",
             command=self._on_assign_custom_back,
-        )
-        self.btn_assign_custom_back.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+        ).grid(row=0, column=1, sticky="ew", padx=(3, 0))
 
-        # Per-card bleed mode
         bleed_row = ctk.CTkFrame(insp, fg_color="transparent")
         bleed_row.grid(row=5, column=0, sticky="ew", padx=10, pady=(2, 6))
         ctk.CTkLabel(bleed_row, text="Card Bleed:", font=ctk.CTkFont(size=12)).pack(side="left")
         self.seg_card_bleed = ctk.CTkSegmentedButton(
-            bleed_row,
-            values=["Auto", "Force Trim", "No Trim"],
-            command=self._on_card_bleed_changed,
+            bleed_row, values=["Auto", "Force Trim", "No Trim"], command=self._on_card_bleed_changed
         )
         self.seg_card_bleed.set("Auto")
         self.seg_card_bleed.pack(side="right")
 
-        # Card slot quick actions
         act_row = ctk.CTkFrame(insp, fg_color="transparent")
         act_row.grid(row=6, column=0, sticky="ew", padx=10, pady=(2, 10))
         act_row.grid_columnconfigure((0, 1, 2, 3), weight=1)
@@ -565,7 +606,12 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             act_row, text="↓", width=36, height=26, fg_color="gray32", command=lambda: self._on_move_selected(1)
         ).grid(row=0, column=2, sticky="ew", padx=2)
         ctk.CTkButton(
-            act_row, text="Remove", height=26, fg_color="#991b1b", hover_color="#b91c1c", command=self._on_remove_selected
+            act_row,
+            text="Remove",
+            height=26,
+            fg_color="#991b1b",
+            hover_color="#b91c1c",
+            command=self._on_remove_selected,
         ).grid(row=0, column=3, sticky="ew", padx=2)
 
         # ---- Section B: Back Alignment & Auto-Bleed Settings ----
@@ -594,7 +640,6 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             command=self._on_settings_changed,
         ).grid(row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(2, 8))
 
-        # Back Nudge X / Y & Bleed Expand
         ctk.CTkLabel(align, text="Back X Offset (mm):").grid(row=3, column=0, sticky="w", padx=10, pady=3)
         self.var_nudge_x = tk.StringVar(value="0.0")
         ent_nx = ctk.CTkEntry(align, textvariable=self.var_nudge_x, width=90)
@@ -616,7 +661,6 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         ent_exp.bind("<FocusOut>", lambda _e: self._on_settings_changed())
         ent_exp.bind("<Return>", lambda _e: self._on_settings_changed())
 
-        # Feature 5: Auto-Trim Baked-In Bleed
         self.var_auto_trim = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(
             align,
@@ -649,9 +693,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         ctk.CTkEntry(out_row, textvariable=self.var_output_dir, placeholder_text="Choose output folder...").grid(
             row=0, column=0, sticky="ew", padx=(0, 6)
         )
-        ctk.CTkButton(out_row, text="Browse", width=68, command=self._on_pick_output_dir).grid(
-            row=0, column=1
-        )
+        ctk.CTkButton(out_row, text="Browse", width=68, command=self._on_pick_output_dir).grid(row=0, column=1)
 
         self.var_export_pngs = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(
@@ -723,11 +765,12 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.config.export_pngs = bool(self.var_export_pngs.get())
         self.config.save()
 
+        self.invalidate_all_sheet_previews()
         self._update_trim_counter()
         self._update_inspector()
-        self.refresh_preview()
+        self.refresh_scroll_viewport()
 
-    # ------------------------------------------------------------------ Feature 1: Master SVG
+    # ------------------------------------------------------------------ Feature 1 & 2: SVG & Template PDF
     def _on_export_master_svg(self) -> None:
         dest = filedialog.asksaveasfilename(
             title="Save 7-Card Cricut Master SVG",
@@ -757,7 +800,6 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         except Exception as exc:
             messagebox.showerror("SVG Export Failed", str(exc))
 
-    # ------------------------------------------------------------------ Feature 2: Template PDF
     def _on_pick_template_pdf(self) -> None:
         path = filedialog.askopenfilename(
             title="Select Cricut Template PDF (cricut_template.pdf)",
@@ -777,7 +819,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
                 loaded = load_cricut_template(pdf_path)
                 self.after(0, lambda: self._on_template_loaded(loaded))
             except Exception as exc:
-                self.after(0, lambda: self._on_template_failed(str(exc), silent_error))
+                self.after(0, lambda err=str(exc): self._on_template_failed(err, silent_error))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -789,7 +831,8 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             text=f"Template Ready: {loaded.pdf_path.name} (7 slots @ {loaded.dpi} DPI)",
             fg_color=("#15803d", "#166534"),
         )
-        self.refresh_preview()
+        self.invalidate_all_sheet_previews()
+        self.refresh_scroll_viewport()
 
     def _on_template_failed(self, err_msg: str, silent: bool) -> None:
         self.lbl_template_status.configure(
@@ -798,7 +841,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         if not silent:
             messagebox.showerror("Template Detection Error", err_msg)
 
-    # ------------------------------------------------------------------ Feature 3: Deck Management
+    # ------------------------------------------------------------------ Deck Loading & PDF Import
     def _on_load_folder(self) -> None:
         initial = self.config.last_card_dir if Path(self.config.last_card_dir).is_dir() else None
         folder = filedialog.askdirectory(title="Select Folder of Card Images", initialdir=initial)
@@ -815,9 +858,10 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             messagebox.showwarning("No Images Found", f"No supported card images found in:\n{folder}")
             return
 
-        self.cards = [CardItem(image_path=str(p)) for p in files]
-        self.current_sheet_idx = 0
-        self.selected_global_idx = 0 if self.cards else None
+        placed = self.deck.append_cards([CardItem(image_path=str(p)) for p in files], replace=True)
+        self.primary_coord = placed[0] if placed else None
+        self.selected_coords = {self.primary_coord} if self.primary_coord else set()
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
 
     def _on_add_images(self) -> None:
@@ -831,10 +875,11 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             return
         self.config.last_card_dir = str(Path(paths[0]).parent)
         self.config.save()
-        for p in paths:
-            self.cards.append(CardItem(image_path=p))
-        if self.selected_global_idx is None and self.cards:
-            self.selected_global_idx = 0
+        placed = self.deck.append_cards([CardItem(image_path=p) for p in paths], replace=False)
+        if self.primary_coord is None and placed:
+            self.primary_coord = placed[0]
+            self.selected_coords = {placed[0]}
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
 
     def _on_files_dropped(self, event: tk.Event) -> None:
@@ -846,7 +891,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         except Exception:
             paths = [raw_data]
 
-        added = 0
+        new_cards: list[CardItem] = []
         pdf_files: list[str] = []
         for raw_p in paths:
             p = Path(raw_p)
@@ -855,18 +900,18 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
                     [f for f in p.iterdir() if f.is_file() and f.suffix.lower() in SUPPORTED_IMAGE_EXTS],
                     key=_natural_sort_key,
                 )
-                for img_f in imgs:
-                    self.cards.append(CardItem(image_path=str(img_f)))
-                    added += 1
+                new_cards.extend(CardItem(image_path=str(f)) for f in imgs)
             elif p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
-                self.cards.append(CardItem(image_path=str(p)))
-                added += 1
+                new_cards.append(CardItem(image_path=str(p)))
             elif p.is_file() and p.suffix.lower() == ".pdf":
                 pdf_files.append(str(p))
 
-        if added:
-            if self.selected_global_idx is None and self.cards:
-                self.selected_global_idx = 0
+        if new_cards:
+            placed = self.deck.append_cards(new_cards, replace=False)
+            if self.primary_coord is None and placed:
+                self.primary_coord = placed[0]
+                self.selected_coords = {placed[0]}
+            self.invalidate_all_sheet_previews()
             self._refresh_all()
 
         if pdf_files:
@@ -925,16 +970,14 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.progress_bar.set(1.0)
         if not card_paths:
             self.lbl_export_status.configure(text="No cards found in PDF")
-            messagebox.showwarning(
-                "No Cards Found",
-                "Could not detect any card images inside the selected PDF(s).",
-            )
+            messagebox.showwarning("No Cards Found", "Could not detect any card images inside the selected PDF(s).")
             return
 
-        for p in card_paths:
-            self.cards.append(CardItem(image_path=p))
-        if self.selected_global_idx is None and self.cards:
-            self.selected_global_idx = 0
+        placed = self.deck.append_cards([CardItem(image_path=p) for p in card_paths], replace=False)
+        if self.primary_coord is None and placed:
+            self.primary_coord = placed[0]
+            self.selected_coords = {placed[0]}
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
 
         self.lbl_export_status.configure(text=f"Imported {len(card_paths)} cards from {total_pages} page(s)")
@@ -950,22 +993,21 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.lbl_export_status.configure(text="PDF import failed")
         messagebox.showerror("PDF Import Failed", err_msg)
 
-    def _on_add_empty_slot(self) -> None:
-        self.cards.append(CardItem(image_path=None))
-        self.selected_global_idx = len(self.cards) - 1
-        self.current_sheet_idx = self.selected_global_idx // CARDS_PER_SHEET
+    def _on_add_sheet(self, is_foil: bool) -> None:
+        new_idx = self.deck.add_sheet(is_foil=is_foil)
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
+        self._scroll_to_sheet(new_idx)
 
     def _on_clear_deck(self) -> None:
-        if not self.cards:
+        if self.deck.total_cards() == 0 and self.deck.sheet_count <= 1:
             return
-        if not messagebox.askyesno("Clear Deck", "Remove all cards from the current deck?"):
+        if not messagebox.askyesno("Clear Deck", "Remove all cards and sheets from the current deck?"):
             return
-        self.cards.clear()
-        self.foil_sheets.clear()
-        self.current_sheet_idx = 0
-        self.selected_global_idx = None
-        self._last_preview_key = None
+        self.deck.clear()
+        self.selected_coords.clear()
+        self.primary_coord = None
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
 
     def _on_pick_default_back(self) -> None:
@@ -977,17 +1019,17 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             return
         self.config.default_back_path = path
         self.config.save()
-        self._last_preview_key = None
+        self.invalidate_all_sheet_previews()
         self._update_default_back_thumb()
         self._update_inspector()
-        self.refresh_preview()
+        self.refresh_scroll_viewport()
 
     def _update_default_back_thumb(self) -> None:
         p = self.config.default_back_path
         if p and Path(p).is_file():
             try:
                 img = load_upright_rgb(p)
-                img.thumbnail((46, 64), Image.Resampling.BILINEAR)
+                img.thumbnail((44, 60), Image.Resampling.BILINEAR)
                 self._default_back_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
                 self.lbl_default_back_thumb.configure(image=self._default_back_ctk_img, text="")
                 self.lbl_default_back_name.configure(text=Path(p).name)
@@ -998,325 +1040,352 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.lbl_default_back_thumb.configure(image=None, text="No\nBack")
         self.lbl_default_back_name.configure(text="Not selected")
 
-    # ------------------------------------------------------------------ Foil Sheet Toggle
-    def _on_toggle_current_sheet_foil(self) -> None:
-        idx = self.current_sheet_idx
-        if idx in self.foil_sheets:
-            self.foil_sheets.remove(idx)
-        else:
-            self.foil_sheets.add(idx)
-        self._last_preview_key = None
-        self._update_foil_status_ui()
-        # Update only the 7 rows belonging to this sheet (instant, no full rebuild!)
-        start = idx * CARDS_PER_SHEET
-        for i in range(start, min(len(self.cards), start + CARDS_PER_SHEET)):
-            self._refresh_single_list_row(i)
-        self.refresh_preview()
-
-    def _update_foil_status_ui(self) -> None:
-        num_sheets = len(chunk_deck_into_sheets(self.cards))
-        self.foil_sheets = {i for i in self.foil_sheets if 0 <= i < num_sheets}
-        is_curr_foil = self.current_sheet_idx in self.foil_sheets
-
-        if is_curr_foil:
-            self.btn_toggle_foil.configure(
-                text="★ FOIL Sheet (On)",
-                fg_color="#ca8a04",
-                hover_color="#a16207",
-            )
-        else:
-            self.btn_toggle_foil.configure(
-                text="☆ Mark Sheet as FOIL",
-                fg_color="gray32",
-                hover_color="#a16207",
-            )
-
-        if self.foil_sheets:
-            nums = ", ".join(f"P{i + 1}" for i in sorted(self.foil_sheets))
-            self.lbl_foil_count.configure(
-                text=f"★ Foil Sheets: {len(self.foil_sheets)} ({nums})",
-                fg_color="#ca8a04",
-            )
-        else:
-            self.lbl_foil_count.configure(
-                text="Foil Sheets: 0",
-                fg_color=("gray45", "gray30"),
-            )
-
-    # ------------------------------------------------------------------ Card Selection & Actions
-    def _get_selected_card(self) -> Optional[CardItem]:
-        if self.selected_global_idx is None:
-            return None
-        if 0 <= self.selected_global_idx < len(self.cards):
-            return self.cards[self.selected_global_idx]
-        return None
-
-    def _select_global_index(self, idx: int) -> None:
-        """O(1) instant card selection — updates 2 list rows and canvas selection box with zero rebuilds."""
-        if not (0 <= idx < len(self.cards)):
-            return
-        old_idx = self.selected_global_idx
-        old_sheet = self.current_sheet_idx
-        self.selected_global_idx = idx
-        self.current_sheet_idx = idx // CARDS_PER_SHEET
-
-        if old_idx is not None and old_idx != idx:
-            self._style_list_row(old_idx)
-        self._style_list_row(idx)
-
+    # ------------------------------------------------------------------ Selection & Multi-Card Sheet Pairing
+    def _on_clear_selection(self) -> None:
+        old = set(self.selected_coords)
+        self.selected_coords.clear()
+        self.primary_coord = None
+        for c in old:
+            self._style_list_row(c)
+        self._update_selection_ui()
         self._update_inspector()
-        if self.current_sheet_idx != old_sheet:
-            self._update_foil_status_ui()
-            self.refresh_preview()
+        self._draw_selection_overlays()
+
+    def _select_coord(self, coord: SlotCoord, toggle_multi: bool = False, scroll_into_view: bool = False) -> None:
+        """O(1) instant card selection or Ctrl+Click multi-selection (zero sheet re-renders!)."""
+        s_idx, slot_idx = coord
+        if not (0 <= s_idx < self.deck.sheet_count and 0 <= slot_idx < CARDS_PER_SHEET):
+            return
+
+        old_sel = set(self.selected_coords)
+        if toggle_multi:
+            if coord in self.selected_coords:
+                self.selected_coords.remove(coord)
+                if self.primary_coord == coord:
+                    self.primary_coord = next(iter(self.selected_coords), None)
+            else:
+                self.selected_coords.add(coord)
+                self.primary_coord = coord
         else:
-            self._draw_selection_overlay()
+            self.selected_coords = {coord}
+            self.primary_coord = coord
 
-    def _on_use_default_back(self) -> None:
-        card = self._get_selected_card()
-        if card is None or self.selected_global_idx is None:
-            return
-        card.custom_back_path = None
-        self._last_preview_key = None
-        self._update_trim_counter()
-        self._update_deck_summary()
-        self._refresh_single_list_row(self.selected_global_idx)
+        for c in old_sel | self.selected_coords:
+            self._style_list_row(c)
+
+        self._update_selection_ui()
         self._update_inspector()
-        self.refresh_preview()
+        if scroll_into_view:
+            self._scroll_to_sheet(s_idx)
+        self._draw_selection_overlays()
 
-    def _on_assign_custom_back(self) -> None:
-        card = self._get_selected_card()
-        if card is None or card.is_empty or self.selected_global_idx is None:
-            messagebox.showinfo("No Card Selected", "Select a non-empty card slot first.")
-            return
-        path = filedialog.askopenfilename(
-            title=f"Select Upright Custom Back for {card.display_name}",
-            filetypes=[("Image Files", "*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff")],
-        )
-        if not path:
-            return
-        card.custom_back_path = path
-        self._last_preview_key = None
-        self._update_trim_counter()
-        self._update_deck_summary()
-        self._refresh_single_list_row(self.selected_global_idx)
-        self._update_inspector()
-        self.refresh_preview()
-
-    def _set_selected_bleed(self, mode: BleedMode) -> None:
-        card = self._get_selected_card()
-        if card is None or self.selected_global_idx is None:
-            return
-        card.bleed_mode = mode
-        self._last_preview_key = None
-        self._update_trim_counter()
-        self._refresh_single_list_row(self.selected_global_idx)
-        self._update_inspector()
-        self.refresh_preview()
-
-    def _on_card_bleed_changed(self, value: str) -> None:
-        mapping: dict[str, BleedMode] = {
-            "Auto": "auto",
-            "Force Trim": "force_trim",
-            "No Trim": "no_trim",
+    def _update_selection_ui(self) -> None:
+        # Prune any out-of-bounds coords
+        self.selected_coords = {
+            (s, sl)
+            for (s, sl) in self.selected_coords
+            if 0 <= s < self.deck.sheet_count
+            and 0 <= sl < CARDS_PER_SHEET
+            and self.deck.get_card((s, sl)) is not None
+            and not self.deck.get_card((s, sl)).is_empty  # type: ignore[union-attr]
         }
-        self._set_selected_bleed(mapping.get(value, "auto"))
+        if self.primary_coord not in self.selected_coords:
+            self.primary_coord = next(iter(sorted(self.selected_coords)), None)
 
-    def _on_duplicate_selected(self) -> None:
-        if self.selected_global_idx is None or not (0 <= self.selected_global_idx < len(self.cards)):
+        n = len(self.selected_coords)
+        self.lbl_sel_info.configure(
+            text=f"{n} selected" if n != 1 else "1 selected",
+            text_color="#38bdf8" if n > 0 else "gray70",
+        )
+        state = "normal" if n > 0 else "disabled"
+        self.btn_to_new_sheet.configure(state=state)
+        self.btn_to_foil_sheet.configure(state=state)
+        self.btn_pair_sheet.configure(state=state)
+
+    def _on_move_selected_to_new_sheet(self, is_foil: bool) -> None:
+        if not self.selected_coords:
             return
-        dup = self.cards[self.selected_global_idx].duplicate()
-        insert_at = self.selected_global_idx + 1
-        self.cards.insert(insert_at, dup)
-        self.selected_global_idx = insert_at
-        self.current_sheet_idx = insert_at // CARDS_PER_SHEET
-        self._last_preview_key = None
+        moved = self.deck.move_cards_to_new_sheet(
+            list(self.selected_coords), is_foil=is_foil, remove_now_empty_sources=True
+        )
+        self.selected_coords = set(moved)
+        self.primary_coord = moved[0] if moved else None
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
+        if moved:
+            self._scroll_to_sheet(moved[0][0])
 
-    def _on_move_selected(self, delta: int) -> None:
-        """O(1) instant adjacent card swap — updates only the 2 swapped list rows in-place."""
-        if self.selected_global_idx is None:
+    def _on_pair_selected_to_sheet(self) -> None:
+        if not self.selected_coords:
             return
-        idx = self.selected_global_idx
-        new_idx = idx + delta
-        if not (0 <= new_idx < len(self.cards)):
-            return
-        self.cards[idx], self.cards[new_idx] = self.cards[new_idx], self.cards[idx]
-        self.selected_global_idx = new_idx
-        self.current_sheet_idx = new_idx // CARDS_PER_SHEET
-        self._last_preview_key = None
+        num_sheets = self.deck.sheet_count
+        foil_nums = [i + 1 for i in self.deck.foil_sheet_indices()]
+        foil_hint = f"\nFOIL sheets: {', '.join(str(n) for n in foil_nums)}" if foil_nums else ""
+        # Show open slot counts per sheet so user knows where space is
+        summary_lines = []
+        for i, s in enumerate(self.deck.sheets):
+            open_slots = CARDS_PER_SHEET - s.card_count
+            star = " ★FOIL" if s.is_foil else ""
+            if open_slots > 0 or s.is_foil:
+                summary_lines.append(f"  Sheet {i + 1}{star}: {s.card_count}/7 ({open_slots} open)")
+        avail_hint = ("\n\nSheets with open slots / FOIL:\n" + "\n".join(summary_lines[:10])) if summary_lines else ""
 
-        self._refresh_single_list_row(idx)
-        self._refresh_single_list_row(new_idx)
-        self._update_foil_status_ui()
-        self._update_inspector()
-        self.refresh_preview()
-
-    def _on_move_to_sheet(self) -> None:
-        """Quickly move the selected card directly to any target sheet (e.g. a FOIL sheet)."""
-        if self.selected_global_idx is None or not (0 <= self.selected_global_idx < len(self.cards)):
-            return
-        num_sheets = len(chunk_deck_into_sheets(self.cards))
-        foil_hint = ""
-        if self.foil_sheets:
-            foil_nums = ", ".join(str(i + 1) for i in sorted(self.foil_sheets))
-            foil_hint = f"\n(FOIL sheets: {foil_nums})"
+        default_sheet = (self.primary_coord[0] + 1) if self.primary_coord else 1
         target = simpledialog.askinteger(
-            "Move Card to Sheet",
-            f"Enter destination Sheet # (1 to {num_sheets}):{foil_hint}",
+            "Pair Selected Cards into Sheet",
+            f"Move {len(self.selected_coords)} selected card(s) into Sheet # (1 to {num_sheets}):{foil_hint}{avail_hint}",
             minvalue=1,
             maxvalue=num_sheets,
-            initialvalue=self.current_sheet_idx + 1,
+            initialvalue=default_sheet,
             parent=self,
         )
         if target is None:
             return
-        card = self.cards.pop(self.selected_global_idx)
-        dest_idx = min((target - 1) * CARDS_PER_SHEET, len(self.cards))
-        self.cards.insert(dest_idx, card)
-        self.selected_global_idx = dest_idx
-        self.current_sheet_idx = dest_idx // CARDS_PER_SHEET
-        self._last_preview_key = None
+
+        moved = self.deck.move_cards_to_existing_sheet(
+            list(self.selected_coords),
+            target_sheet_idx=target - 1,
+            remove_now_empty_sources=True,
+        )
+        if moved:
+            self.selected_coords = set(moved)
+            self.primary_coord = moved[0]
+            self.invalidate_all_sheet_previews()
+            self._refresh_all()
+            self._scroll_to_sheet(moved[0][0])
+
+    def _on_toggle_sheet_foil(self, sheet_idx: int) -> None:
+        if not (0 <= sheet_idx < self.deck.sheet_count):
+            return
+        self.deck.toggle_sheet_foil(sheet_idx)
+        uid = self.deck.sheets[sheet_idx].uid
+        self._sheet_photo_cache.pop(uid, None)
+        self._rendered_canvas_sheets.discard(sheet_idx)
+        self._update_foil_status_ui()
+        for sl in range(CARDS_PER_SHEET):
+            self._refresh_single_list_row((sheet_idx, sl))
+        self.refresh_scroll_viewport()
+
+    def _on_delete_sheet(self, sheet_idx: int) -> None:
+        if not (0 <= sheet_idx < self.deck.sheet_count):
+            return
+        sheet = self.deck.sheets[sheet_idx]
+        if not sheet.is_completely_empty:
+            if not messagebox.askyesno(
+                "Delete Sheet",
+                f"Sheet {sheet_idx + 1} still has {sheet.card_count} card(s). Delete the entire sheet?",
+            ):
+                return
+        self.deck.remove_sheet(sheet_idx)
+        self.selected_coords.clear()
+        self.primary_coord = None
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
 
-    def _on_clear_selected_slot(self) -> None:
-        card = self._get_selected_card()
-        if card is None or self.selected_global_idx is None:
+    def _on_use_default_back(self) -> None:
+        if not self.selected_coords:
             return
-        card.image_path = None
-        card.custom_back_path = None
-        self._last_preview_key = None
+        touched_sheets: set[int] = set()
+        for coord in self.selected_coords:
+            card = self.deck.get_card(coord)
+            if card is not None:
+                card.custom_back_path = None
+                touched_sheets.add(coord[0])
+                self._refresh_single_list_row(coord)
+        self._invalidate_sheets(touched_sheets)
         self._update_trim_counter()
         self._update_deck_summary()
-        self._refresh_single_list_row(self.selected_global_idx)
         self._update_inspector()
-        self.refresh_preview()
+        self.refresh_scroll_viewport()
+
+    def _on_assign_custom_back(self) -> None:
+        if not self.selected_coords:
+            messagebox.showinfo("No Card Selected", "Select at least one card first.")
+            return
+        primary = self.deck.get_card(self.primary_coord) if self.primary_coord else None
+        label = primary.display_name if primary else f"{len(self.selected_coords)} cards"
+        path = filedialog.askopenfilename(
+            title=f"Select Upright Custom Back for {label}",
+            filetypes=[("Image Files", "*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff")],
+        )
+        if not path:
+            return
+        touched_sheets: set[int] = set()
+        for coord in self.selected_coords:
+            card = self.deck.get_card(coord)
+            if card is not None and not card.is_empty:
+                card.custom_back_path = path
+                touched_sheets.add(coord[0])
+                self._refresh_single_list_row(coord)
+        self._invalidate_sheets(touched_sheets)
+        self._update_trim_counter()
+        self._update_deck_summary()
+        self._update_inspector()
+        self.refresh_scroll_viewport()
+
+    def _set_selected_bleed(self, mode: BleedMode) -> None:
+        if not self.selected_coords:
+            return
+        touched_sheets: set[int] = set()
+        for coord in self.selected_coords:
+            card = self.deck.get_card(coord)
+            if card is not None:
+                card.bleed_mode = mode
+                touched_sheets.add(coord[0])
+                self._refresh_single_list_row(coord)
+        self._invalidate_sheets(touched_sheets)
+        self._update_trim_counter()
+        self._update_inspector()
+        self.refresh_scroll_viewport()
+
+    def _on_card_bleed_changed(self, value: str) -> None:
+        mapping: dict[str, BleedMode] = {"Auto": "auto", "Force Trim": "force_trim", "No Trim": "no_trim"}
+        self._set_selected_bleed(mapping.get(value, "auto"))
+
+    def _on_duplicate_selected(self) -> None:
+        if self.primary_coord is None:
+            return
+        new_coord = self.deck.duplicate_slot(self.primary_coord)
+        if new_coord is None:
+            return
+        self.primary_coord = new_coord
+        self.selected_coords = {new_coord}
+        self.invalidate_all_sheet_previews()
+        self._refresh_all()
+        self._scroll_to_sheet(new_coord[0])
+
+    def _on_move_selected(self, delta: int) -> None:
+        """O(1) instant adjacent slot swap — invalidates only the 1-2 touched sheets."""
+        if self.primary_coord is None:
+            return
+        old_coord = self.primary_coord
+        new_coord = self.deck.move_slot_step(old_coord, delta)
+        if new_coord is None:
+            return
+        self.primary_coord = new_coord
+        self.selected_coords = {new_coord}
+        self._invalidate_sheets({old_coord[0], new_coord[0]})
+        self._rebuild_card_list()
+        self._update_selection_ui()
+        self._update_inspector()
+        self.refresh_scroll_viewport()
+        if new_coord[0] != old_coord[0]:
+            self._scroll_to_sheet(new_coord[0])
 
     def _on_remove_selected(self) -> None:
-        if self.selected_global_idx is None or not (0 <= self.selected_global_idx < len(self.cards)):
+        if not self.selected_coords:
             return
-        self.cards.pop(self.selected_global_idx)
-        if not self.cards:
-            self.selected_global_idx = None
-            self.current_sheet_idx = 0
-        else:
-            self.selected_global_idx = min(self.selected_global_idx, len(self.cards) - 1)
-            self.current_sheet_idx = self.selected_global_idx // CARDS_PER_SHEET
-        self._last_preview_key = None
+        self.deck.remove_coords(self.selected_coords, compact_empty_sheets=True)
+        self.selected_coords.clear()
+        self.primary_coord = None
+        self.invalidate_all_sheet_previews()
         self._refresh_all()
 
-    # ------------------------------------------------------------------ Preview & Navigation
-    def _on_prev_sheet(self) -> None:
-        if self.current_sheet_idx > 0:
-            self.current_sheet_idx -= 1
-            self._update_foil_status_ui()
-            self.refresh_preview()
+    # ------------------------------------------------------------------ Virtualized Smooth-Scroll Canvas
+    def _block_height(self) -> int:
+        return SHEET_HEADER_H + self._sheet_h + SHEET_GAP
 
-    def _on_next_sheet(self) -> None:
-        sheets = chunk_deck_into_sheets(self.cards)
-        if self.current_sheet_idx < len(sheets) - 1:
-            self.current_sheet_idx += 1
-            self._update_foil_status_ui()
-            self.refresh_preview()
+    def _sheet_top_y(self, sheet_idx: int) -> int:
+        return SHEET_TOP_PAD + sheet_idx * self._block_height()
 
-    def _on_canvas_mousewheel(self, event: tk.Event) -> None:
-        """Scroll mouse wheel over the sheet preview to flip between sheets."""
-        import time
+    def invalidate_all_sheet_previews(self) -> None:
+        self._sheet_photo_cache.clear()
+        self._rendered_canvas_sheets.clear()
+        self._visible_hitboxes.clear()
+        self._header_buttons.clear()
+        self.preview_canvas.delete("all")
 
-        now = time.monotonic()
-        if now - self._last_wheel_time < 0.06:
-            return
-        self._last_wheel_time = now
-        delta = getattr(event, "delta", 0)
-        if delta < 0:
-            self._on_next_sheet()
-        elif delta > 0:
-            self._on_prev_sheet()
+    def _invalidate_sheets(self, sheet_indices: set[int]) -> None:
+        for s_idx in sheet_indices:
+            if 0 <= s_idx < self.deck.sheet_count:
+                uid = self.deck.sheets[s_idx].uid
+                self._sheet_photo_cache.pop(uid, None)
+            self._rendered_canvas_sheets.discard(s_idx)
+            self.preview_canvas.delete(f"sheet_{s_idx}")
 
     def _on_toggle_side(self, val: str) -> None:
         self.preview_side = "back" if val == "Back View" else "front"
-        self.refresh_preview()
-
-    def _hit_test_slot(self, canvas_x: int, canvas_y: int) -> Optional[int]:
-        px = canvas_x - self._preview_origin_x
-        py = canvas_y - self._preview_origin_y
-        for hb in self.current_hitboxes:
-            if hb.x0 <= px <= hb.x1 and hb.y0 <= py <= hb.y1:
-                return hb.slot_index
-        return None
-
-    def _select_slot_on_current_sheet(self, slot_idx: int) -> bool:
-        global_idx = self.current_sheet_idx * CARDS_PER_SHEET + slot_idx
-        if global_idx < len(self.cards):
-            self._select_global_index(global_idx)
-            return True
-        return False
-
-    def _on_canvas_left_click(self, event: tk.Event) -> None:
-        slot_idx = self._hit_test_slot(event.x, event.y)
-        if slot_idx is not None:
-            self._select_slot_on_current_sheet(slot_idx)
-
-    def _on_canvas_right_click(self, event: tk.Event) -> None:
-        slot_idx = self._hit_test_slot(event.x, event.y)
-        if slot_idx is not None and self._select_slot_on_current_sheet(slot_idx):
-            try:
-                self.slot_menu.tk_popup(event.x_root, event.y_root)
-            finally:
-                self.slot_menu.grab_release()
+        self.invalidate_all_sheet_previews()
+        self.refresh_scroll_viewport()
 
     def _on_canvas_resize(self, _event: tk.Event) -> None:
         if self._resize_after_id is not None:
             self.after_cancel(self._resize_after_id)
-        self._resize_after_id = self.after(60, self.refresh_preview)
+        self._resize_after_id = self.after(70, self._handle_canvas_resize)
 
-    def _draw_selection_overlay(self) -> None:
-        """Draw the cyan selection box directly on the Tk canvas (0 ms, no PIL re-render)."""
-        self.preview_canvas.delete("sel_box")
-        if self.selected_global_idx is None:
+    def _handle_canvas_resize(self) -> None:
+        self._resize_after_id = None
+        cw = max(320, self.preview_canvas.winfo_width())
+        ch = max(420, self.preview_canvas.winfo_height())
+        new_h = min(max(440, ch - 86), int((cw - 40) * (11.0 / 8.5)))
+        new_w = int(round(new_h * (8.5 / 11.0)))
+        new_ox = max(12, (cw - new_w) // 2)
+        if abs(new_h - self._sheet_h) > 6 or abs(new_ox - self._sheet_origin_x) > 4:
+            self._sheet_h = new_h
+            self._sheet_w = new_w
+            self._sheet_origin_x = new_ox
+            self.invalidate_all_sheet_previews()
+        self.refresh_scroll_viewport()
+
+    def _on_scrollbar_move(self, *args: object) -> None:
+        self.preview_canvas.yview(*args)
+        self._schedule_visible_render()
+
+    def _on_canvas_yscroll_set(self, first: str, last: str) -> None:
+        self.preview_scrollbar.set(float(first), float(last))
+        self._schedule_visible_render()
+
+    def _smooth_scroll_units(self, units: int) -> None:
+        self.preview_canvas.yview_scroll(units, "units")
+        self._schedule_visible_render()
+
+    def _on_canvas_mousewheel(self, event: tk.Event) -> None:
+        delta = getattr(event, "delta", 0)
+        if delta == 0:
             return
-        if self.selected_global_idx // CARDS_PER_SHEET != self.current_sheet_idx:
+        # Smooth continuous scrolling (3 * 20px = 60px per standard wheel notch)
+        steps = int(round((-delta / 120.0) * 3))
+        if steps == 0:
+            steps = -1 if delta > 0 else 1
+        self._smooth_scroll_units(steps)
+
+    def _schedule_visible_render(self) -> None:
+        if self._scroll_render_after_id is not None:
             return
-        slot_idx = self.selected_global_idx % CARDS_PER_SHEET
-        for hb in self.current_hitboxes:
-            if hb.slot_index == slot_idx:
-                self.preview_canvas.create_rectangle(
-                    self._preview_origin_x + hb.x0 - 2,
-                    self._preview_origin_y + hb.y0 - 2,
-                    self._preview_origin_x + hb.x1 + 2,
-                    self._preview_origin_y + hb.y1 + 2,
-                    outline="#00b4ff",
-                    width=3,
-                    tags="sel_box",
-                )
-                break
+        self._scroll_render_after_id = self.after(10, self._run_scheduled_visible_render)
 
-    def refresh_preview(self) -> None:
-        sheets = chunk_deck_into_sheets(self.cards)
-        self.current_sheet_idx = max(0, min(self.current_sheet_idx, len(sheets) - 1))
-        sheet_cards = sheets[self.current_sheet_idx]
-        is_foil = self.current_sheet_idx in self.foil_sheets
+    def _run_scheduled_visible_render(self) -> None:
+        self._scroll_render_after_id = None
+        self._ensure_visible_sheets_rendered()
 
-        foil_lbl = "  ★ FOIL" if is_foil else ""
-        self.lbl_sheet_info.configure(text=f"Sheet {self.current_sheet_idx + 1} of {len(sheets)}{foil_lbl}")
-        self.btn_prev_sheet.configure(state="normal" if self.current_sheet_idx > 0 else "disabled")
-        self.btn_next_sheet.configure(
-            state="normal" if self.current_sheet_idx < len(sheets) - 1 else "disabled"
-        )
+    def _scroll_to_sheet(self, sheet_idx: int) -> None:
+        if self.deck.sheet_count <= 0:
+            return
+        sheet_idx = max(0, min(sheet_idx, self.deck.sheet_count - 1))
+        total_h = max(1, SHEET_TOP_PAD + self.deck.sheet_count * self._block_height() + 24)
+        target_y = max(0, self._sheet_top_y(sheet_idx) - 8)
+        self.preview_canvas.yview_moveto(min(1.0, target_y / float(total_h)))
+        self._ensure_visible_sheets_rendered()
 
-        cw = max(300, self.preview_canvas.winfo_width())
-        ch = max(400, self.preview_canvas.winfo_height())
-        avail_h = max(320, ch - 16)
-        avail_w = max(240, cw - 16)
-        target_h = min(avail_h, int(avail_w * (11.0 / 8.5)))
+    def refresh_scroll_viewport(self) -> None:
+        num_sheets = self.deck.sheet_count
+        cw = max(320, self.preview_canvas.winfo_width())
+        self._sheet_origin_x = max(12, (cw - self._sheet_w) // 2)
+        total_h = SHEET_TOP_PAD + num_sheets * self._block_height() + 24
+        self.preview_canvas.configure(scrollregion=(0, 0, cw, total_h))
 
+        self.lbl_sheet_info.configure(text=f"{num_sheets} Sheet{'s' if num_sheets != 1 else ''}")
+        self._ensure_visible_sheets_rendered()
+
+    def _get_or_render_sheet(self, sheet_idx: int) -> tuple[ImageTk.PhotoImage, list[PreviewHitbox]]:
+        sheet = self.deck.sheets[sheet_idx]
         sheet_sig = tuple(
-            (c.image_path, c.custom_back_path, c.bleed_mode) if c else None for c in sheet_cards
+            (c.image_path, c.custom_back_path, c.bleed_mode) if c else None for c in sheet.slots
         )
-        preview_key = (
-            self.current_sheet_idx,
+        cache_key = (
             self.preview_side,
-            target_h,
-            is_foil,
+            self._sheet_h,
+            sheet.is_foil,
             sheet_sig,
             self.template.pdf_path if self.template else None,
             self.config.default_back_path,
@@ -1331,67 +1400,241 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             self.config.card_gap_mm,
         )
 
-        if preview_key != self._last_preview_key:
-            rendered = render_sheet_preview(
-                template=self.template,
-                sheet_cards=sheet_cards,
-                config=self.config,
-                side=self.preview_side,
-                selected_slot_index=None,  # Drawn directly on tk.Canvas for 0ms clicks!
-                preview_height=target_h,
-                thumb_cache=self.thumb_cache,
-                is_foil=is_foil,
-            )
-            self.current_hitboxes = rendered.hitboxes
-            self._preview_tk_img = ImageTk.PhotoImage(rendered.image)
-            self._last_preview_key = preview_key
+        cached = self._sheet_photo_cache.get(sheet.uid)
+        if cached is not None and cached[0] == cache_key:
+            self._sheet_photo_cache.move_to_end(sheet.uid)
+            return cached[1], cached[2]
 
-            self.preview_canvas.delete("all")
-            self._preview_origin_x = max(0, (cw - rendered.image.width) // 2)
-            self._preview_origin_y = max(0, (ch - rendered.image.height) // 2)
-            self.preview_canvas.create_image(
-                self._preview_origin_x,
-                self._preview_origin_y,
-                anchor="nw",
-                image=self._preview_tk_img,
-                tags="sheet_img",
-            )
+        rendered = render_sheet_preview(
+            template=self.template,
+            sheet_cards=sheet.slots,
+            config=self.config,
+            side=self.preview_side,
+            selected_slot_index=None,
+            preview_height=self._sheet_h,
+            thumb_cache=self.thumb_cache,
+            is_foil=sheet.is_foil,
+        )
+        photo = ImageTk.PhotoImage(rendered.image)
+        self._sheet_photo_cache[sheet.uid] = (cache_key, photo, rendered.hitboxes)
+        if len(self._sheet_photo_cache) > MAX_CACHED_SHEET_PHOTOS:
+            self._sheet_photo_cache.popitem(last=False)
+        return photo, rendered.hitboxes
 
-        self._draw_selection_overlay()
+    def _ensure_visible_sheets_rendered(self) -> None:
+        num_sheets = self.deck.sheet_count
+        if num_sheets == 0:
+            return
+
+        ch = max(400, self.preview_canvas.winfo_height())
+        view_top = self.preview_canvas.canvasy(0)
+        view_bot = self.preview_canvas.canvasy(ch)
+        bh = self._block_height()
+
+        first_vis = max(0, int((view_top - SHEET_TOP_PAD) // bh) - 1)
+        last_vis = min(num_sheets - 1, int((view_bot - SHEET_TOP_PAD) // bh) + 1)
+        wanted = set(range(first_vis, last_vis + 1))
+
+        # Unload canvas items for sheets scrolled far off-screen
+        for stale in list(self._rendered_canvas_sheets - wanted):
+            self.preview_canvas.delete(f"sheet_{stale}")
+            self._rendered_canvas_sheets.discard(stale)
+            self._visible_hitboxes.pop(stale, None)
+            self._header_buttons.pop(stale, None)
+
+        # Render newly visible sheets
+        for s_idx in sorted(wanted):
+            if s_idx in self._rendered_canvas_sheets:
+                continue
+            self._draw_sheet_block(s_idx)
+
+        self._draw_selection_overlays()
+
+    def _draw_sheet_block(self, sheet_idx: int) -> None:
+        sheet = self.deck.sheets[sheet_idx]
+        tag = f"sheet_{sheet_idx}"
+        self.preview_canvas.delete(tag)
+
+        ox = self._sheet_origin_x
+        top_y = self._sheet_top_y(sheet_idx)
+        img_y = top_y + SHEET_HEADER_H
+        photo, hitboxes = self._get_or_render_sheet(sheet_idx)
+        sw = photo.width()
+
+        # Header bar above sheet
+        hdr_bg = "#3b2f0b" if sheet.is_foil else "#222228"
+        self.preview_canvas.create_rectangle(
+            ox, top_y, ox + sw, img_y - 2, fill=hdr_bg, outline="#3f3f46", width=1, tags=tag
+        )
+        foil_txt = "  ★ FOIL" if sheet.is_foil else ""
+        self.preview_canvas.create_text(
+            ox + 10,
+            top_y + (SHEET_HEADER_H - 2) // 2,
+            text=f"Sheet {sheet_idx + 1} of {self.deck.sheet_count}  ({sheet.card_count}/7 cards){foil_txt}",
+            fill="#fde68a" if sheet.is_foil else "#e4e4e7",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+            tags=tag,
+        )
+
+        # Clickable FOIL toggle button on header
+        del_rect: Optional[tuple[int, int, int, int]] = None
+        right_x = ox + sw - 8
+        if self.deck.sheet_count > 1:
+            dx0, dy0, dx1, dy1 = right_x - 24, top_y + 5, right_x, img_y - 7
+            self.preview_canvas.create_rectangle(
+                dx0, dy0, dx1, dy1, fill="#7f1d1d", outline="", tags=tag
+            )
+            self.preview_canvas.create_text(
+                (dx0 + dx1) // 2, (dy0 + dy1) // 2, text="✕", fill="#ffffff", font=("Segoe UI", 9, "bold"), tags=tag
+            )
+            del_rect = (dx0, dy0, dx1, dy1)
+            right_x = dx0 - 6
+
+        fx0, fy0, fx1, fy1 = right_x - 108, top_y + 5, right_x, img_y - 7
+        foil_btn_bg = "#ca8a04" if sheet.is_foil else "#3f3f46"
+        foil_btn_lbl = "★ FOIL (On)" if sheet.is_foil else "☆ Mark FOIL"
+        self.preview_canvas.create_rectangle(
+            fx0, fy0, fx1, fy1, fill=foil_btn_bg, outline="", tags=tag
+        )
+        self.preview_canvas.create_text(
+            (fx0 + fx1) // 2,
+            (fy0 + fy1) // 2,
+            text=foil_btn_lbl,
+            fill="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+            tags=tag,
+        )
+        self._header_buttons[sheet_idx] = ((fx0, fy0, fx1, fy1), del_rect)
+
+        # Sheet preview image
+        self.preview_canvas.create_image(ox, img_y, anchor="nw", image=photo, tags=tag)
+        self._visible_hitboxes[sheet_idx] = hitboxes
+        self._rendered_canvas_sheets.add(sheet_idx)
+
+    def _draw_selection_overlays(self) -> None:
+        """Draw crisp cyan (primary) & amber (multi-selected) rectangles directly on Tk canvas (0 ms)."""
+        self.preview_canvas.delete("sel_box")
+        ox = self._sheet_origin_x
+        for s_idx in self._rendered_canvas_sheets:
+            hitboxes = self._visible_hitboxes.get(s_idx)
+            if not hitboxes:
+                continue
+            img_y = self._sheet_top_y(s_idx) + SHEET_HEADER_H
+            for hb in hitboxes:
+                coord = (s_idx, hb.slot_index)
+                if coord not in self.selected_coords:
+                    continue
+                is_primary = coord == self.primary_coord
+                color = "#00c8ff" if is_primary else "#f59e0b"
+                self.preview_canvas.create_rectangle(
+                    ox + hb.x0 - 2,
+                    img_y + hb.y0 - 2,
+                    ox + hb.x1 + 2,
+                    img_y + hb.y1 + 2,
+                    outline=color,
+                    width=3,
+                    tags="sel_box",
+                )
+
+    def _hit_test_canvas(self, event_x: int, event_y: int) -> tuple[Optional[str], Optional[object]]:
+        cx = int(self.preview_canvas.canvasx(event_x))
+        cy = int(self.preview_canvas.canvasy(event_y))
+
+        # Check sheet header buttons first
+        for s_idx, (foil_rect, del_rect) in self._header_buttons.items():
+            fx0, fy0, fx1, fy1 = foil_rect
+            if fx0 <= cx <= fx1 and fy0 <= cy <= fy1:
+                return ("foil_btn", s_idx)
+            if del_rect is not None:
+                dx0, dy0, dx1, dy1 = del_rect
+                if dx0 <= cx <= dx1 and dy0 <= cy <= dy1:
+                    return ("del_sheet_btn", s_idx)
+
+        # Check visible sheet card slots
+        ox = self._sheet_origin_x
+        for s_idx in self._rendered_canvas_sheets:
+            img_y = self._sheet_top_y(s_idx) + SHEET_HEADER_H
+            if not (img_y <= cy <= img_y + self._sheet_h):
+                continue
+            px = cx - ox
+            py = cy - img_y
+            for hb in self._visible_hitboxes.get(s_idx, []):
+                if hb.x0 <= px <= hb.x1 and hb.y0 <= py <= hb.y1:
+                    return ("slot", (s_idx, hb.slot_index))
+        return (None, None)
+
+    def _on_canvas_left_click(self, event: tk.Event) -> None:
+        kind, payload = self._hit_test_canvas(event.x, event.y)
+        if kind == "foil_btn" and isinstance(payload, int):
+            self._on_toggle_sheet_foil(payload)
+            return
+        if kind == "del_sheet_btn" and isinstance(payload, int):
+            self._on_delete_sheet(payload)
+            return
+        if kind == "slot" and isinstance(payload, tuple):
+            coord: SlotCoord = payload
+            card = self.deck.get_card(coord)
+            if card is not None and not card.is_empty:
+                ctrl_held = bool(getattr(event, "state", 0) & 0x0004)
+                self._select_coord(coord, toggle_multi=ctrl_held, scroll_into_view=False)
+
+    def _on_canvas_right_click(self, event: tk.Event) -> None:
+        kind, payload = self._hit_test_canvas(event.x, event.y)
+        if kind == "slot" and isinstance(payload, tuple):
+            coord: SlotCoord = payload
+            card = self.deck.get_card(coord)
+            if card is not None and not card.is_empty:
+                if coord not in self.selected_coords:
+                    self._select_coord(coord, toggle_multi=False, scroll_into_view=False)
+                try:
+                    self.slot_menu.tk_popup(event.x_root, event.y_root)
+                finally:
+                    self.slot_menu.grab_release()
 
     # ------------------------------------------------------------------ Fast Upright List & Inspector
     def _refresh_all(self) -> None:
         self._update_trim_counter()
         self._update_foil_status_ui()
+        self._update_selection_ui()
         self._rebuild_card_list()
         self._update_inspector()
-        self.refresh_preview()
+        self.refresh_scroll_viewport()
 
     def _update_deck_summary(self) -> None:
-        non_empty = sum(1 for c in self.cards if not c.is_empty)
-        dfc_count = sum(1 for c in self.cards if c.is_dfc)
-        self.lbl_deck_summary.configure(text=f"Deck: {non_empty} cards ({dfc_count} DFC)")
+        self.lbl_deck_summary.configure(
+            text=f"Deck: {self.deck.total_cards()} cards ({self.deck.total_dfc()} DFC)"
+        )
+
+    def _update_foil_status_ui(self) -> None:
+        foils = self.deck.foil_sheet_indices()
+        if foils:
+            nums = ", ".join(f"P{i + 1}" for i in foils)
+            self.lbl_foil_count.configure(
+                text=f"★ Foil Sheets: {len(foils)} ({nums})",
+                fg_color="#ca8a04",
+            )
+        else:
+            self.lbl_foil_count.configure(
+                text="Foil Sheets: 0",
+                fg_color=("gray45", "gray30"),
+            )
 
     def _update_trim_counter(self) -> None:
         count = 0
-        for card in self.cards:
-            if card.is_empty:
-                continue
-            if will_card_be_trimmed(
-                card.image_path,
-                card.bleed_mode,
-                self.config.auto_trim_bleed,
-                self.config.manual_trim_mm,
-            ):
-                count += 1
-            if card.is_dfc and will_card_be_trimmed(
-                card.custom_back_path,
-                card.bleed_mode,
-                self.config.auto_trim_bleed,
-                self.config.manual_trim_mm,
-            ):
-                count += 1
-        self.lbl_trim_count.configure(text=f"Auto-Trimmed: {count} image(s)")
+        for sheet in self.deck.sheets:
+            for card in sheet.slots:
+                if card is None or card.is_empty:
+                    continue
+                if will_card_be_trimmed(
+                    card.image_path, card.bleed_mode, self.config.auto_trim_bleed, self.config.manual_trim_mm
+                ):
+                    count += 1
+                if card.is_dfc and will_card_be_trimmed(
+                    card.custom_back_path, card.bleed_mode, self.config.auto_trim_bleed, self.config.manual_trim_mm
+                ):
+                    count += 1
+        self.lbl_trim_count.configure(text=f"Auto-Trimmed: {count}")
 
     def _get_mini_thumb(self, image_path: Optional[str]) -> Optional[ImageTk.PhotoImage]:
         if not image_path:
@@ -1410,77 +1653,71 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self._mini_thumb_cache[image_path] = photo
         return photo
 
-    def _row_colors(self, idx: int) -> tuple[str, str]:
-        """Return (bg_hex, fg_hex) for a deck list row based on selection and FOIL status."""
-        if idx == self.selected_global_idx:
+    def _row_colors(self, coord: SlotCoord) -> tuple[str, str]:
+        if coord == self.primary_coord:
             return ("#1e3a8a", "#ffffff")
-        sheet_idx = idx // CARDS_PER_SHEET
-        if sheet_idx in self.foil_sheets:
+        if coord in self.selected_coords:
+            return ("#92400e", "#ffffff")
+        if 0 <= coord[0] < self.deck.sheet_count and self.deck.sheets[coord[0]].is_foil:
             return ("#3a2e0c", "#fde68a")
         return ("#26262b", "#e4e4e7")
 
-    def _format_row_text(self, idx: int) -> str:
-        card = self.cards[idx]
-        sheet_idx = idx // CARDS_PER_SHEET
-        sheet_num = sheet_idx + 1
-        slot_num = idx % CARDS_PER_SHEET + 1
-        foil_prefix = "★" if sheet_idx in self.foil_sheets else ""
-
+    def _format_row_text(self, coord: SlotCoord) -> str:
+        s_idx, slot_idx = coord
+        card = self.deck.get_card(coord)
+        if card is None:
+            return f"P{s_idx + 1}-S{slot_idx + 1}  (Empty)"
+        foil_prefix = "★" if self.deck.sheets[s_idx].is_foil else ""
         badges = []
         if card.is_dfc:
             badges.append("[DFC]")
         if not card.is_empty and will_card_be_trimmed(
-            card.image_path,
-            card.bleed_mode,
-            self.config.auto_trim_bleed,
-            self.config.manual_trim_mm,
+            card.image_path, card.bleed_mode, self.config.auto_trim_bleed, self.config.manual_trim_mm
         ):
             badges.append("[TRIM]")
         badge_str = (" " + " ".join(badges)) if badges else ""
-        return f"{foil_prefix}P{sheet_num}-S{slot_num}  {card.display_name[:20]}{badge_str}"
+        return f"{foil_prefix}P{s_idx + 1}-S{slot_idx + 1}  {card.display_name[:20]}{badge_str}"
 
-    def _style_list_row(self, idx: int) -> None:
-        """Update only the background/font weight of a single row (O(1), < 0.2 ms)."""
-        if not (0 <= idx < len(self._list_rows)):
+    def _style_list_row(self, coord: SlotCoord) -> None:
+        widgets = self._list_rows.get(coord)
+        if widgets is None:
             return
-        row, lbl_t, lbl_n, _btn_dup, _btn_del = self._list_rows[idx]
-        bg, fg = self._row_colors(idx)
-        is_sel = idx == self.selected_global_idx
+        row, lbl_t, lbl_n, _btn_dup, _btn_del = widgets
+        bg, fg = self._row_colors(coord)
+        is_sel = coord in self.selected_coords
         row.configure(bg=bg)
         lbl_t.configure(bg=bg)
         lbl_n.configure(bg=bg, fg=fg, font=("Segoe UI", 9, "bold" if is_sel else "normal"))
 
-    def _refresh_single_list_row(self, idx: int) -> None:
-        """Update thumbnail, text, and colors of one row in-place without rebuilding the list."""
-        if not (0 <= idx < len(self._list_rows)) or not (0 <= idx < len(self.cards)):
+    def _refresh_single_list_row(self, coord: SlotCoord) -> None:
+        widgets = self._list_rows.get(coord)
+        if widgets is None:
             return
-        card = self.cards[idx]
-        row, lbl_t, lbl_n, _btn_dup, _btn_del = self._list_rows[idx]
-        bg, fg = self._row_colors(idx)
-        is_sel = idx == self.selected_global_idx
-
+        card = self.deck.get_card(coord)
+        row, lbl_t, lbl_n, _btn_dup, _btn_del = widgets
+        bg, fg = self._row_colors(coord)
+        is_sel = coord in self.selected_coords
         row.configure(bg=bg)
-        photo = self._get_mini_thumb(card.image_path) if not card.is_empty else None
+        photo = self._get_mini_thumb(card.image_path) if (card and not card.is_empty) else None
         if photo is not None:
             lbl_t.configure(image=photo, text="", bg=bg)
         else:
-            lbl_t.configure(image="", text="—" if card.is_empty else "?", bg=bg, fg="#9ca3af")
-
+            lbl_t.configure(image="", text="—", bg=bg, fg="#9ca3af")
         lbl_n.configure(
-            text=self._format_row_text(idx),
+            text=self._format_row_text(coord),
             bg=bg,
             fg=fg,
             font=("Segoe UI", 9, "bold" if is_sel else "normal"),
         )
 
     def _rebuild_card_list(self) -> None:
-        """Build lightweight native Tk rows (100x faster than recreating hundreds of CTk canvases)."""
         for child in self.card_list_frame.winfo_children():
             child.destroy()
         self._list_rows.clear()
         self._update_deck_summary()
 
-        if not self.cards:
+        coords = self.deck.all_non_empty_coords()
+        if not coords:
             ctk.CTkLabel(
                 self.card_list_frame,
                 text="Load a folder of card images,\nimport a PDF, or click '+ Add Images'.",
@@ -1489,32 +1726,27 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             ).grid(row=0, column=0, pady=30)
             return
 
-        for idx, card in enumerate(self.cards):
-            bg, fg = self._row_colors(idx)
-            is_sel = idx == self.selected_global_idx
+        for row_num, coord in enumerate(coords):
+            card = self.deck.get_card(coord)
+            if card is None:
+                continue
+            bg, fg = self._row_colors(coord)
+            is_sel = coord in self.selected_coords
 
             row = tk.Frame(self.card_list_frame, bg=bg, bd=0, highlightthickness=0, cursor="hand2")
-            row.grid(row=idx, column=0, sticky="ew", pady=1)
+            row.grid(row=row_num, column=0, sticky="ew", pady=1)
             row.grid_columnconfigure(1, weight=1)
 
-            photo = self._get_mini_thumb(card.image_path) if not card.is_empty else None
+            photo = self._get_mini_thumb(card.image_path)
             if photo is not None:
                 lbl_t = tk.Label(row, image=photo, bg=bg, bd=0, width=30, height=40)
             else:
-                lbl_t = tk.Label(
-                    row,
-                    text="—" if card.is_empty else "?",
-                    bg=bg,
-                    fg="#9ca3af",
-                    bd=0,
-                    width=4,
-                    height=2,
-                )
+                lbl_t = tk.Label(row, text="?", bg=bg, fg="#9ca3af", bd=0, width=4, height=2)
             lbl_t.grid(row=0, column=0, padx=(4, 5), pady=2)
 
             lbl_n = tk.Label(
                 row,
-                text=self._format_row_text(idx),
+                text=self._format_row_text(coord),
                 bg=bg,
                 fg=fg,
                 anchor="w",
@@ -1535,7 +1767,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
                 bd=0,
                 font=("Segoe UI", 8),
                 cursor="hand2",
-                command=lambda i=idx: (self._select_global_index(i), self._on_duplicate_selected()),
+                command=lambda c=coord: (self._select_coord(c, False, False), self._on_duplicate_selected()),
             )
             btn_dup.grid(row=0, column=2, padx=2, pady=4)
 
@@ -1551,18 +1783,22 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
                 bd=0,
                 font=("Segoe UI", 8),
                 cursor="hand2",
-                command=lambda i=idx: (self._select_global_index(i), self._on_remove_selected()),
+                command=lambda c=coord: (self._select_coord(c, False, False), self._on_remove_selected()),
             )
             btn_del.grid(row=0, column=3, padx=(0, 4), pady=4)
 
-            for w in (row, lbl_t, lbl_n):
-                w.bind("<Button-1>", lambda _e, i=idx: self._select_global_index(i))
+            def _on_row_click(ev: tk.Event, c: SlotCoord = coord) -> None:
+                ctrl = bool(getattr(ev, "state", 0) & 0x0004)
+                self._select_coord(c, toggle_multi=ctrl, scroll_into_view=not ctrl)
 
-            self._list_rows.append((row, lbl_t, lbl_n, btn_dup, btn_del))
+            for w in (row, lbl_t, lbl_n):
+                w.bind("<Button-1>", _on_row_click)
+
+            self._list_rows[coord] = (row, lbl_t, lbl_n, btn_dup, btn_del)
 
     def _update_inspector(self) -> None:
-        card = self._get_selected_card()
-        if card is None or self.selected_global_idx is None:
+        card = self.deck.get_card(self.primary_coord) if self.primary_coord else None
+        if card is None or self.primary_coord is None:
             self.lbl_insp_title.configure(text="Click any card in the preview or list")
             self.lbl_insp_front.configure(image=None, text="—")
             self.lbl_insp_back.configure(image=None, text="—")
@@ -1572,26 +1808,24 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             self._insp_back_ctk_img = None
             return
 
-        sheet_num = self.selected_global_idx // CARDS_PER_SHEET + 1
-        slot_num = self.selected_global_idx % CARDS_PER_SHEET + 1
-        self.lbl_insp_title.configure(text=f"Sheet {sheet_num} • Slot {slot_num}: {card.display_name}")
+        s_idx, slot_idx = self.primary_coord
+        extra = f" (+{len(self.selected_coords) - 1} more)" if len(self.selected_coords) > 1 else ""
+        self.lbl_insp_title.configure(
+            text=f"Sheet {s_idx + 1} • Slot {slot_idx + 1}: {card.display_name}{extra}"
+        )
 
-        # Front upright thumbnail
         if not card.is_empty and card.image_path and Path(card.image_path).is_file():
-            f_img = self.thumb_cache.get_upright(card.image_path, max_side=240)
+            f_img = self.thumb_cache.get_upright(card.image_path, max_side=220)
             if f_img is not None:
                 ft = f_img.copy()
-                ft.thumbnail((115, 160), Image.Resampling.LANCZOS)
+                ft.thumbnail((115, 160), Image.Resampling.BILINEAR)
                 self._insp_front_ctk_img = ctk.CTkImage(light_image=ft, dark_image=ft, size=ft.size)
                 self.lbl_insp_front.configure(image=self._insp_front_ctk_img, text="")
             try:
                 w, h = get_upright_dimensions(card.image_path)
                 ratio = w / float(h) if h else 0.0
                 trimmed = will_card_be_trimmed(
-                    card.image_path,
-                    card.bleed_mode,
-                    self.config.auto_trim_bleed,
-                    self.config.manual_trim_mm,
+                    card.image_path, card.bleed_mode, self.config.auto_trim_bleed, self.config.manual_trim_mm
                 )
                 self.lbl_insp_meta.configure(
                     text=f"Source: {w}x{h} px (ratio {ratio:.3f}) • Bleed Trim: {'YES' if trimmed else 'No'}"
@@ -1601,9 +1835,8 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         else:
             self._insp_front_ctk_img = None
             self.lbl_insp_front.configure(image=None, text="Empty")
-            self.lbl_insp_meta.configure(text="Empty slot — skipped during export")
+            self.lbl_insp_meta.configure(text="")
 
-        # Back upright thumbnail
         if card.is_dfc and card.custom_back_path and Path(card.custom_back_path).is_file():
             self.lbl_insp_back_hdr.configure(text="Back (Custom DFC)")
             back_path = card.custom_back_path
@@ -1612,17 +1845,16 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             back_path = self.config.default_back_path
 
         if not card.is_empty and back_path and Path(back_path).is_file():
-            b_img = self.thumb_cache.get_upright(back_path, max_side=240)
+            b_img = self.thumb_cache.get_upright(back_path, max_side=220)
             if b_img is not None:
                 bt = b_img.copy()
-                bt.thumbnail((115, 160), Image.Resampling.LANCZOS)
+                bt.thumbnail((115, 160), Image.Resampling.BILINEAR)
                 self._insp_back_ctk_img = ctk.CTkImage(light_image=bt, dark_image=bt, size=bt.size)
                 self.lbl_insp_back.configure(image=self._insp_back_ctk_img, text="")
         else:
             self._insp_back_ctk_img = None
             self.lbl_insp_back.configure(image=None, text="No Back")
 
-        # Per-card bleed segmented button
         rev_map = {"auto": "Auto", "force_trim": "Force Trim", "no_trim": "No Trim"}
         self.seg_card_bleed.set(rev_map.get(card.bleed_mode, "Auto"))
 
@@ -1658,7 +1890,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             )
             return
 
-        if not any(not c.is_empty for c in self.cards):
+        if self.deck.total_cards() == 0:
             messagebox.showwarning("No Cards Loaded", "Add at least one card image before exporting.")
             return
 
@@ -1671,27 +1903,27 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.progress_bar.set(0)
         self.lbl_export_status.configure(text="Starting 600 DPI export...")
 
-        cards_snapshot = list(self.cards)
-        foil_snapshot = set(self.foil_sheets)
+        sheets_snapshot = [
+            DeckSheet(slots=list(s.slots), is_foil=s.is_foil, uid=s.uid) for s in self.deck.sheets
+        ]
         template_ref = self.template
 
         def _progress(step: int, total: int, msg: str) -> None:
             frac = step / float(max(1, total))
-            self.after(0, lambda: self._update_export_progress(frac, msg))
+            self.after(0, lambda f=frac, m=msg: self._update_export_progress(f, m))
 
         def _worker() -> None:
             try:
-                res = export_deck_pdfs(
+                res = export_sheets_pdfs(
                     template=template_ref,
-                    cards=cards_snapshot,
+                    sheets=sheets_snapshot,
                     config=self.config,
                     output_dir=out_dir,
                     progress_cb=_progress,
-                    foil_sheets=foil_snapshot,
                 )
                 self.after(0, lambda: self._on_export_complete(res))
             except Exception as exc:
-                self.after(0, lambda: self._on_export_error(str(exc)))
+                self.after(0, lambda err=str(exc): self._on_export_error(err))
 
         threading.Thread(target=_worker, daemon=True).start()
 

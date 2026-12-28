@@ -66,3 +66,40 @@ class CardItem:
             custom_back_path=self.custom_back_path,
             bleed_mode=self.bleed_mode,
         )
+
+
+CARDS_PER_SHEET = 7
+
+
+@dataclass
+class DeckSheet:
+    """An independent 7-slot sheet that can hold partial cards and its own FOIL flag."""
+
+    slots: list[Optional[CardItem]] = field(default_factory=lambda: [None] * CARDS_PER_SHEET)
+    is_foil: bool = False
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+
+    def __post_init__(self) -> None:
+        if len(self.slots) < CARDS_PER_SHEET:
+            self.slots.extend([None] * (CARDS_PER_SHEET - len(self.slots)))
+        elif len(self.slots) > CARDS_PER_SHEET:
+            self.slots = self.slots[:CARDS_PER_SHEET]
+
+    @property
+    def card_count(self) -> int:
+        return sum(1 for c in self.slots if c is not None and not c.is_empty)
+
+    @property
+    def empty_slot_indices(self) -> list[int]:
+        return [i for i, c in enumerate(self.slots) if c is None or c.is_empty]
+
+    @property
+    def is_completely_empty(self) -> bool:
+        return self.card_count == 0
+
+    def first_empty_slot(self) -> Optional[int]:
+        for i, c in enumerate(self.slots):
+            if c is None or c.is_empty:
+                return i
+        return None
+

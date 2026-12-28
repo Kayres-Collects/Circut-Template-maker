@@ -18,13 +18,12 @@ from .card_processor import (
     prepare_card_image,
 )
 from .config import AppConfig
-from .models import CardItem, DetectedSlot
+from .models import CARDS_PER_SHEET, CardItem, DeckSheet, DetectedSlot
 from .template_detector import LoadedTemplate
 
 MM_PER_INCH = 25.4
 US_LETTER_W_PT = 612.0  # 8.5 in * 72 pt/in
 US_LETTER_H_PT = 792.0  # 11.0 in * 72 pt/in
-CARDS_PER_SHEET = 7
 
 
 @dataclass(frozen=True)
@@ -236,25 +235,27 @@ def _encode_png_bytes(image_rgb: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def export_deck_pdfs(
+def export_sheets_pdfs(
     template: LoadedTemplate,
-    cards: Sequence[CardItem],
+    sheets: Sequence[DeckSheet],
     config: AppConfig,
     output_dir: Path | str,
     progress_cb: Optional[ProgressCallback] = None,
-    foil_sheets: Optional[set[int]] = None,
 ) -> ExportResult:
-    """Export lossless 600 DPI fronts_600dpi.pdf and backs_600dpi.pdf (plus optional PNGs).
+    """Export lossless 600 DPI fronts_600dpi.pdf and backs_600dpi.pdf from independent DeckSheets.
 
-    Any sheet index in foil_sheets gets a crisp star printed in the white space left of Slot 1.
+    Supports partial sheets (e.g. a 3-card FOIL sheet followed by 7-card standard sheets).
+    Sheets with is_foil=True get a crisp 5-point star printed in the white space left of Slot 1.
     """
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    sheets = chunk_deck_into_sheets(cards)
-    num_sheets = len(sheets)
-    valid_foil_indices = sorted(i for i in (foil_sheets or set()) if 0 <= i < num_sheets)
-    foil_set = set(valid_foil_indices)
+    active_sheets = [s for s in sheets if not s.is_completely_empty]
+    if not active_sheets:
+        active_sheets = [DeckSheet()]
+
+    num_sheets = len(active_sheets)
+    foil_sheet_numbers = [i + 1 for i, s in enumerate(active_sheets) if s.is_foil]
 
     total_steps = num_sheets * 2 + 2
     step = 0
@@ -268,16 +269,16 @@ def export_deck_pdfs(
     total_trimmed_backs = 0
 
     try:
-        for zero_idx, sheet_cards in enumerate(sheets):
+        for zero_idx, sheet in enumerate(active_sheets):
             sheet_num = zero_idx + 1
-            is_foil = zero_idx in foil_set
+            is_foil = sheet.is_foil
             foil_tag = "_FOIL" if is_foil else ""
 
             if progress_cb:
                 label = " [★ FOIL]" if is_foil else ""
                 progress_cb(step, total_steps, f"Rendering Front Sheet {sheet_num}/{num_sheets}{label} at 600 DPI...")
             front_img, placed, trimmed_f = compose_front_sheet(
-                template, sheet_cards, config, is_foil=is_foil
+                template, sheet.slots, config, is_foil=is_foil
             )
             total_placed += placed
             total_trimmed_fronts += trimmed_f
@@ -291,7 +292,7 @@ def export_deck_pdfs(
 
             if progress_cb:
                 progress_cb(step, total_steps, f"Rendering Back Sheet {sheet_num}/{num_sheets} at 600 DPI...")
-            back_img, trimmed_b = compose_back_sheet(template, sheet_cards, config)
+            back_img, trimmed_b = compose_back_sheet(template, sheet.slots, config)
             total_trimmed_backs += trimmed_b
             back_png = _encode_png_bytes(back_img)
             _append_lossless_png_stream(backs_doc, back_png)
@@ -328,5 +329,29 @@ def export_deck_pdfs(
         trimmed_front_count=total_trimmed_fronts,
         trimmed_back_count=total_trimmed_backs,
         png_paths=png_paths,
-        foil_sheet_numbers=[i + 1 for i in valid_foil_indices],
+        foil_sheet_numbers=foil_sheet_numbers,
+    )
+
+
+def export_deck_pdfs(
+    template: LoadedTemplate,
+    cards: Sequence[CardItem],
+    config: AppConfig,
+    output_dir: Path | str,
+    progress_cb: Optional[ProgressCallback] = None,
+    foil_sheets: Optional[set[int]] = None,
+) -> ExportResult:
+    """Export lossless 600 DPI PDFs from a flat card list (convenience wrapper over export_sheets_pdfs)."""
+    chunks = chunk_deck_into_sheets(cards)
+    foil_set = foil_sheets or set()
+    deck_sheets = [
+        DeckSheet(slots=chunk, is_foil=(idx in foil_set))
+        for idx, chunk in enumerate(chunks)
+    ]
+    return export_sheets_pdfs(
+        template=template,
+        sheets=deck_sheets,
+        config=config,
+        output_dir=output_dir,
+        progress_cb=progress_cb,
     )
