@@ -28,6 +28,7 @@ from .card_processor import get_upright_dimensions, load_upright_rgb, will_card_
 from .config import AppConfig, get_app_base_dir
 from .models import BleedMode, CardItem
 from .pdf_exporter import CARDS_PER_SHEET, ExportResult, chunk_deck_into_sheets, export_deck_pdfs
+from .pdf_importer import PdfImportResult, extract_cards_from_pdf
 from .preview_renderer import PreviewHitbox, PreviewSide, ThumbnailCache, render_sheet_preview
 from .svg_generator import generate_master_svg
 from .template_detector import LoadedTemplate, TemplateDetectionError, load_cricut_template
@@ -272,13 +273,22 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             deck_ctrl, text="Load Card Folder...", command=self._on_load_folder
         ).grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
+        self.btn_import_pdf = ctk.CTkButton(
+            deck_ctrl,
+            text="Import Cards from PDF...",
+            fg_color="#7c3aed",
+            hover_color="#6d28d9",
+            command=self._on_import_cards_pdf,
+        )
+        self.btn_import_pdf.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
         ctk.CTkButton(
             deck_ctrl, text="+ Add Images", fg_color="gray32", command=self._on_add_images
-        ).grid(row=1, column=0, sticky="ew", padx=(0, 3))
+        ).grid(row=2, column=0, sticky="ew", padx=(0, 3))
 
         ctk.CTkButton(
             deck_ctrl, text="+ Empty Slot", fg_color="gray32", command=self._on_add_empty_slot
-        ).grid(row=1, column=1, sticky="ew", padx=(3, 0))
+        ).grid(row=2, column=1, sticky="ew", padx=(3, 0))
 
         # Default Card Back panel
         back_box = ctk.CTkFrame(left, corner_radius=8)
@@ -801,6 +811,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             paths = [raw_data]
 
         added = 0
+        pdf_files: list[str] = []
         for raw_p in paths:
             p = Path(raw_p)
             if p.is_dir():
@@ -814,11 +825,94 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             elif p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS:
                 self.cards.append(CardItem(image_path=str(p)))
                 added += 1
+            elif p.is_file() and p.suffix.lower() == ".pdf":
+                pdf_files.append(str(p))
 
         if added:
             if self.selected_global_idx is None and self.cards:
                 self.selected_global_idx = 0
             self._refresh_all()
+
+        if pdf_files:
+            self._import_pdfs_async(pdf_files)
+
+    def _on_import_cards_pdf(self) -> None:
+        initial = self.config.last_card_dir if Path(self.config.last_card_dir).is_dir() else None
+        paths = filedialog.askopenfilenames(
+            title="Select Card PDF(s) to Extract Losslessly",
+            initialdir=initial,
+            filetypes=[("PDF Files", "*.pdf")],
+        )
+        if not paths:
+            return
+        self.config.last_card_dir = str(Path(paths[0]).parent)
+        self.config.save()
+        self._import_pdfs_async(list(paths))
+
+    def _import_pdfs_async(self, pdf_paths: list[str]) -> None:
+        self.btn_import_pdf.configure(state="disabled", text="Extracting PDF Cards...")
+        self.progress_bar.set(0)
+        self.lbl_export_status.configure(text=f"Extracting cards from {len(pdf_paths)} PDF(s)...")
+
+        def _worker() -> None:
+            all_card_paths: list[str] = []
+            total_pages = 0
+            unique_imgs = 0
+            flattened = 0
+            try:
+                for file_idx, pdf_p in enumerate(pdf_paths):
+                    def _cb(done: int, total: int, msg: str, fi: int = file_idx) -> None:
+                        frac = (fi + (done / float(max(1, total)))) / float(max(1, len(pdf_paths)))
+                        self.after(0, lambda f=frac, m=msg: self._update_export_progress(f, m))
+
+                    res: PdfImportResult = extract_cards_from_pdf(pdf_p, progress_cb=_cb)
+                    all_card_paths.extend(res.card_paths)
+                    total_pages += res.pages_processed
+                    unique_imgs += res.unique_images_extracted
+                    flattened += res.flattened_pages_cropped
+
+                self.after(
+                    0,
+                    lambda: self._on_pdf_import_complete(
+                        all_card_paths, total_pages, unique_imgs, flattened
+                    ),
+                )
+            except Exception as exc:
+                self.after(0, lambda err=str(exc): self._on_pdf_import_error(err))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_pdf_import_complete(
+        self, card_paths: list[str], total_pages: int, unique_imgs: int, flattened: int
+    ) -> None:
+        self.btn_import_pdf.configure(state="normal", text="Import Cards from PDF...")
+        self.progress_bar.set(1.0)
+        if not card_paths:
+            self.lbl_export_status.configure(text="No cards found in PDF")
+            messagebox.showwarning(
+                "No Cards Found",
+                "Could not detect any card images inside the selected PDF(s).",
+            )
+            return
+
+        for p in card_paths:
+            self.cards.append(CardItem(image_path=p))
+        if self.selected_global_idx is None and self.cards:
+            self.selected_global_idx = 0
+        self._refresh_all()
+
+        self.lbl_export_status.configure(text=f"Imported {len(card_paths)} cards from {total_pages} page(s)")
+        extra = f"\nFlattened sheets auto-cropped: {flattened}" if flattened else ""
+        messagebox.showinfo(
+            "PDF Cards Imported",
+            f"Imported {len(card_paths)} card(s) losslessly from {total_pages} PDF page(s)!\n"
+            f"Unique raw images extracted: {unique_imgs}{extra}",
+        )
+
+    def _on_pdf_import_error(self, err_msg: str) -> None:
+        self.btn_import_pdf.configure(state="normal", text="Import Cards from PDF...")
+        self.lbl_export_status.configure(text="PDF import failed")
+        messagebox.showerror("PDF Import Failed", err_msg)
 
     def _on_add_empty_slot(self) -> None:
         self.cards.append(CardItem(image_path=None))

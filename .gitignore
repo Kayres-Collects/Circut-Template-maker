@@ -11,3 +11,4 @@ build/
 dist/
 *.spec
 release_bundle/
+imported_pdfs/
