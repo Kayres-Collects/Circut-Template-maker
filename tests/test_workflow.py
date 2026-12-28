@@ -279,16 +279,16 @@ def test_feature6_end_to_end_export_and_preview_and_config(tmp_path: Path) -> No
         CardItem(image_path=str(mpc_card)),
     ]
 
-    # Live preview rendering (Front & Back)
-    prev_f = render_sheet_preview(tpl, deck[:7], cfg, side="front", selected_slot_index=1)
-    prev_b = render_sheet_preview(tpl, deck[:7], cfg, side="back", selected_slot_index=1)
+    # Live preview rendering (Front & Back, including FOIL banner)
+    prev_f = render_sheet_preview(tpl, deck[:7], cfg, side="front", selected_slot_index=1, is_foil=True)
+    prev_b = render_sheet_preview(tpl, deck[:7], cfg, side="back", selected_slot_index=1, is_foil=True)
     assert len(prev_f.hitboxes) == 7
     assert len(prev_b.hitboxes) == 7
     assert prev_f.image.height == 760
     assert prev_b.image.height == 760
 
-    # Full 600 DPI PDF + PNG export
-    res = export_deck_pdfs(tpl, deck, cfg, tmp_path / "out")
+    # Full 600 DPI PDF + PNG export with Sheet 1 (index 0) marked as FOIL
+    res = export_deck_pdfs(tpl, deck, cfg, tmp_path / "out", foil_sheets={0})
     assert res.page_count == 2
     assert res.total_cards_placed == 8  # 9 items minus 1 empty slot
     assert res.trimmed_front_count == 3  # 3 MPC cards
@@ -296,6 +296,15 @@ def test_feature6_end_to_end_export_and_preview_and_config(tmp_path: Path) -> No
     assert res.fronts_pdf.is_file()
     assert res.backs_pdf.is_file()
     assert len(res.png_paths) == 4  # 2 fronts + 2 backs
+    assert res.foil_sheet_numbers == [1]
+    assert res.foil_fronts_pdf is not None and res.foil_fronts_pdf.is_file()
+    assert res.standard_fronts_pdf is not None and res.standard_fronts_pdf.is_file()
+    assert res.foil_summary_txt is not None and res.foil_summary_txt.is_file()
+    assert any("_FOIL_" in p.name for p in res.png_paths)
+
+    with fitz.open(str(res.foil_fronts_pdf)) as foil_doc, fitz.open(str(res.standard_fronts_pdf)) as std_doc:
+        assert len(foil_doc) == 1
+        assert len(std_doc) == 1
 
     # Verify exported PDFs are exact US Letter 2-page lossless 600 DPI PDFs
     with fitz.open(str(res.fronts_pdf)) as fdoc, fitz.open(str(res.backs_pdf)) as bdoc:

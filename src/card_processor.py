@@ -30,15 +30,32 @@ class BackPlacement:
     rotation_ccw: int  # 0, 90, 180, or 270
 
 
+_DIM_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
+
+
 def get_upright_dimensions(image_path: Path | str) -> tuple[int, int]:
-    """Read an image's upright (EXIF-normalized) dimensions without decoding full pixel data."""
-    with Image.open(image_path) as img:
+    """Read an image's upright (EXIF-normalized) dimensions with fast in-memory caching."""
+    p = Path(image_path)
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        cached = _DIM_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        key = None
+
+    with Image.open(p) as img:
         w, h = img.size
         exif = img.getexif()
         orientation = exif.get(274, 1) if exif else 1
-        if orientation in (5, 6, 7, 8):
-            return (h, w)
-        return (w, h)
+        dims = (h, w) if orientation in (5, 6, 7, 8) else (w, h)
+
+    if key is not None:
+        if len(_DIM_CACHE) > 2000:
+            _DIM_CACHE.clear()
+        _DIM_CACHE[key] = dims
+    return dims
 
 
 def needs_auto_bleed_trim(width: int, height: int) -> bool:

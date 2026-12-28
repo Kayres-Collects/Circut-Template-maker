@@ -1,4 +1,4 @@
-"""Fast screen-resolution live sheet preview renderer with hit-testing and DFC badges."""
+"""Fast screen-resolution live sheet preview renderer with multi-level caching, hit-testing, and badges."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .card_processor import (
     will_card_be_trimmed,
 )
 from .config import AppConfig
-from .models import CardItem, DetectedSlot
+from .models import BleedMode, CardItem, DetectedSlot
 from .svg_generator import compute_svg_layout_mm
 from .template_detector import LoadedTemplate
 
@@ -47,31 +47,70 @@ class RenderedPreview:
 
 
 class ThumbnailCache:
-    """Lightweight in-memory cache of upright RGB images to keep live preview snappy."""
+    """Two-level in-memory image cache so live previews and card reordering feel instantaneous."""
 
-    def __init__(self, max_entries: int = 250) -> None:
-        self._cache: dict[tuple[str, int, int], Image.Image] = {}
-        self._max_entries = max_entries
+    def __init__(self, max_upright: int = 300, max_rendered: int = 400) -> None:
+        self._upright_cache: dict[tuple[str, int], Image.Image] = {}
+        self._rendered_cache: dict[tuple[str, int, int, int, str, bool, float], Image.Image] = {}
+        self._max_upright = max_upright
+        self._max_rendered = max_rendered
 
-    def get_upright(self, path: str, max_side: int = 512) -> Optional[Image.Image]:
-        key = (path, max_side, 0)
-        if key in self._cache:
-            return self._cache[key]
+    def get_upright(self, path: str, max_side: int = 400) -> Optional[Image.Image]:
+        key = (path, max_side)
+        cached = self._upright_cache.get(key)
+        if cached is not None:
+            return cached
         if not path or not Path(path).is_file():
             return None
         try:
             img = load_upright_rgb(path)
-            img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            if len(self._cache) >= self._max_entries:
-                # Evict oldest entry
-                self._cache.pop(next(iter(self._cache)))
-            self._cache[key] = img
+            img.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
+            if len(self._upright_cache) >= self._max_upright:
+                self._upright_cache.pop(next(iter(self._upright_cache)))
+            self._upright_cache[key] = img
             return img
         except Exception:
             return None
 
+    def get_rendered_card(
+        self,
+        path: str,
+        target_w: int,
+        target_h: int,
+        rotation_ccw: int,
+        bleed_mode: BleedMode,
+        global_auto_trim: bool,
+        manual_trim_mm: float,
+    ) -> Optional[Image.Image]:
+        """Return a cached trimmed, rotated, and preview-sized card image."""
+        rot = rotation_ccw % 360
+        key = (path, target_w, target_h, rot, bleed_mode, global_auto_trim, round(manual_trim_mm, 3))
+        cached = self._rendered_cache.get(key)
+        if cached is not None:
+            return cached
+
+        base = self.get_upright(path, max_side=max(360, max(target_w, target_h) + 64))
+        if base is None:
+            return None
+
+        trimmed, _ = apply_bleed_trim(
+            base,
+            bleed_mode=bleed_mode,
+            global_auto_trim=global_auto_trim,
+            manual_trim_mm=manual_trim_mm,
+        )
+        if rot != 0:
+            trimmed = trimmed.rotate(rot, expand=True)
+        resized = trimmed.resize((max(1, target_w), max(1, target_h)), Image.Resampling.BILINEAR)
+
+        if len(self._rendered_cache) >= self._max_rendered:
+            self._rendered_cache.pop(next(iter(self._rendered_cache)))
+        self._rendered_cache[key] = resized
+        return resized
+
     def clear(self) -> None:
-        self._cache.clear()
+        self._upright_cache.clear()
+        self._rendered_cache.clear()
 
 
 def build_synthetic_slots(config: AppConfig) -> list[DetectedSlot]:
@@ -99,13 +138,23 @@ def build_synthetic_slots(config: AppConfig) -> list[DetectedSlot]:
     return slots
 
 
+_FONT_CACHE: dict[int, ImageFont.ImageFont] = {}
+
+
 def _load_font(size: int) -> ImageFont.ImageFont:
+    cached = _FONT_CACHE.get(size)
+    if cached is not None:
+        return cached
     for name in ("segoeui.ttf", "arial.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
         try:
-            return ImageFont.truetype(name, size)
+            f = ImageFont.truetype(name, size)
+            _FONT_CACHE[size] = f
+            return f
         except Exception:
             continue
-    return ImageFont.load_default()
+    f = ImageFont.load_default()
+    _FONT_CACHE[size] = f
+    return f
 
 
 def render_sheet_preview(
@@ -116,6 +165,7 @@ def render_sheet_preview(
     selected_slot_index: Optional[int] = None,
     preview_height: int = 760,
     thumb_cache: Optional[ThumbnailCache] = None,
+    is_foil: bool = False,
 ) -> RenderedPreview:
     """Render a fast interactive preview of a 7-card sheet (Front or Back view)."""
     cache = thumb_cache or ThumbnailCache()
@@ -144,11 +194,13 @@ def render_sheet_preview(
 
     draw = ImageDraw.Draw(canvas)
 
-    # Subtle page border
-    draw.rectangle([0, 0, pw - 1, ph - 1], outline=(180, 185, 195), width=1)
+    # Page border (gold highlight if marked as FOIL sheet)
+    if is_foil:
+        draw.rectangle([1, 1, pw - 2, ph - 2], outline=(234, 179, 8), width=4)
+    else:
+        draw.rectangle([0, 0, pw - 1, ph - 1], outline=(180, 185, 195), width=1)
 
     if side == "front" and template is None:
-        # Draw subtle placeholder corner marks so user knows template isn't loaded yet
         m = int(round(pw * 0.045))
         arm = int(round(pw * 0.06))
         col = (210, 215, 225)
@@ -168,7 +220,6 @@ def render_sheet_preview(
     expand_mm = max(0.0, float(config.back_bleed_expand_mm)) if side == "back" else 0.0
     expand_px_preview = int(round((expand_mm / MM_PER_INCH) * dpi * scale))
 
-    # Prepare back-pass data if needed
     slot_rects_preview: list[tuple[int, int, int, int, int, int, Optional[Image.Image]]] = []
 
     for slot, card in zip(slots, sheet_cards):
@@ -208,22 +259,16 @@ def render_sheet_preview(
 
         rendered_card: Optional[Image.Image] = None
         if img_path:
-            base = cache.get_upright(img_path, max_side=max(rw, rh) * 2 + 64)
-            if base is not None:
-                bmode = card.bleed_mode if (card and (side == "front" or card.is_dfc)) else "auto"
-                trimmed_img, _ = apply_bleed_trim(
-                    base,
-                    bleed_mode=bmode,
-                    global_auto_trim=config.auto_trim_bleed,
-                    manual_trim_mm=config.manual_trim_mm,
-                )
-                if rot % 360 != 0:
-                    trimmed_img = trimmed_img.rotate(rot % 360, expand=True)
-                target_w = rw + 2 * expand_px_preview
-                target_h = rh + 2 * expand_px_preview
-                rendered_card = trimmed_img.resize(
-                    (max(1, target_w), max(1, target_h)), Image.Resampling.LANCZOS
-                )
+            bmode: BleedMode = card.bleed_mode if (card and (side == "front" or card.is_dfc)) else "auto"
+            rendered_card = cache.get_rendered_card(
+                path=img_path,
+                target_w=rw + 2 * expand_px_preview,
+                target_h=rh + 2 * expand_px_preview,
+                rotation_ccw=rot,
+                bleed_mode=bmode,
+                global_auto_trim=config.auto_trim_bleed,
+                manual_trim_mm=config.manual_trim_mm,
+            )
 
         slot_rects_preview.append((slot.index, rx, ry, rw, rh, expand_px_preview, rendered_card))
 
@@ -255,33 +300,26 @@ def render_sheet_preview(
                 align="center",
             )
 
-        # Draw cut-box outline & selection highlight
+        # Cut-box outline (optional selection highlight if caller wants it baked in)
         is_selected = selected_slot_index == idx
         if is_selected:
             draw.rectangle([rx - 2, ry - 2, rx + rw + 2, ry + rh + 2], outline=(0, 180, 255), width=3)
         else:
-            outline_col = (140, 150, 165) if side == "front" else (180, 188, 200)
+            outline_col = (217, 165, 20) if is_foil else ((140, 150, 165) if side == "front" else (180, 188, 200))
             draw.rectangle([rx, ry, rx + rw, ry + rh], outline=outline_col, width=1)
 
-        # Slot number pill (top-left of box)
-        pill_text = str(idx + 1)
+        # Slot number pill
         draw.rounded_rectangle([rx + 4, ry + 4, rx + 22, ry + 22], radius=4, fill=(24, 28, 36))
-        draw.text((rx + 13, ry + 13), pill_text, fill=(255, 255, 255), font=slot_font, anchor="mm")
+        draw.text((rx + 13, ry + 13), str(idx + 1), fill=(255, 255, 255), font=slot_font, anchor="mm")
 
-        # DFC badge for double-sided cards
+        # DFC badge
         if card and not card.is_empty and card.is_dfc:
             bx1 = rx + rw - 4
             bx0 = max(rx + 26, bx1 - 36)
             draw.rounded_rectangle([bx0, ry + 4, bx1, ry + 22], radius=4, fill=(217, 70, 239))
-            draw.text(
-                ((bx0 + bx1) // 2, ry + 13),
-                "DFC",
-                fill=(255, 255, 255),
-                font=badge_font,
-                anchor="mm",
-            )
+            draw.text(((bx0 + bx1) // 2, ry + 13), "DFC", fill=(255, 255, 255), font=badge_font, anchor="mm")
 
-        # Auto-trim indicator badge (bottom-right)
+        # TRIM badge
         if card and not card.is_empty:
             target_path = card.image_path if side == "front" else card.custom_back_path
             if target_path and will_card_be_trimmed(
@@ -295,12 +333,13 @@ def render_sheet_preview(
                 ty1 = ry + rh - 4
                 ty0 = ty1 - 17
                 draw.rounded_rectangle([tx0, ty0, tx1, ty1], radius=3, fill=(16, 145, 110))
-                draw.text(
-                    ((tx0 + tx1) // 2, (ty0 + ty1) // 2),
-                    "TRIM",
-                    fill=(255, 255, 255),
-                    font=badge_font,
-                    anchor="mm",
-                )
+                draw.text(((tx0 + tx1) // 2, (ty0 + ty1) // 2), "TRIM", fill=(255, 255, 255), font=badge_font, anchor="mm")
+
+    # Preview-only FOIL banner at top center (does not print onto exported PDFs)
+    if is_foil:
+        banner_w = 136
+        bx0 = (pw - banner_w) // 2
+        draw.rounded_rectangle([bx0, 6, bx0 + banner_w, 26], radius=6, fill=(202, 138, 4))
+        draw.text((pw // 2, 16), "★ FOIL SHEET", fill=(255, 255, 255), font=badge_font, anchor="mm")
 
     return RenderedPreview(image=canvas, hitboxes=hitboxes)

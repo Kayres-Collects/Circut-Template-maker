@@ -9,7 +9,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from typing import Optional
 
 import customtkinter as ctk
@@ -152,6 +152,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         self.template: Optional[LoadedTemplate] = None
         self.cards: list[CardItem] = []
+        self.foil_sheets: set[int] = set()  # 0-based sheet indices marked as FOIL
         self.current_sheet_idx: int = 0
         self.preview_side: PreviewSide = "front"
         self.selected_global_idx: Optional[int] = None
@@ -159,17 +160,25 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.thumb_cache = ThumbnailCache()
         self._is_exporting = False
 
-        # Keep references to Tk images so garbage collector doesn't clear them
+        # Performance caches for instant selection & card reordering
         self._preview_tk_img: Optional[ImageTk.PhotoImage] = None
+        self._last_preview_key: Optional[tuple] = None
         self._default_back_ctk_img: Optional[ctk.CTkImage] = None
         self._insp_front_ctk_img: Optional[ctk.CTkImage] = None
         self._insp_back_ctk_img: Optional[ctk.CTkImage] = None
-        self._list_thumb_refs: list[ctk.CTkImage] = []
+        self._mini_thumb_cache: dict[str, ImageTk.PhotoImage] = {}
+        self._list_rows: list[tuple[tk.Frame, tk.Label, tk.Label, tk.Button, tk.Button]] = []
 
         self._build_ui()
         self._sync_settings_to_ui()
         self._update_default_back_thumb()
         self._refresh_all()
+
+        # Fast keyboard shortcuts for sheet paging and card reordering
+        self.bind("<Prior>", lambda _e: self._on_prev_sheet())
+        self.bind("<Next>", lambda _e: self._on_next_sheet())
+        self.bind("<Control-Up>", lambda _e: self._on_move_selected(-1))
+        self.bind("<Control-Down>", lambda _e: self._on_move_selected(1))
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -227,7 +236,19 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             pady=4,
             font=ctk.CTkFont(size=12),
         )
-        self.lbl_trim_count.pack(side="left")
+        self.lbl_trim_count.pack(side="left", padx=(0, 8))
+
+        self.lbl_foil_count = ctk.CTkLabel(
+            status_box,
+            text="Foil Sheets: 0",
+            fg_color=("gray45", "gray30"),
+            text_color="white",
+            corner_radius=6,
+            padx=10,
+            pady=4,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.lbl_foil_count.pack(side="left")
 
         btn_box = ctk.CTkFrame(bar, fg_color="transparent")
         btn_box.grid(row=0, column=2, padx=16, pady=8, sticky="e")
@@ -371,7 +392,17 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.btn_next_sheet = ctk.CTkButton(
             pager, text="Next ▶", width=72, command=self._on_next_sheet
         )
-        self.btn_next_sheet.pack(side="left", padx=(8, 0))
+        self.btn_next_sheet.pack(side="left", padx=(8, 12))
+
+        self.btn_toggle_foil = ctk.CTkButton(
+            pager,
+            text="☆ Mark Sheet as FOIL",
+            width=150,
+            fg_color="gray32",
+            hover_color="#a16207",
+            command=self._on_toggle_current_sheet_foil,
+        )
+        self.btn_toggle_foil.pack(side="left")
 
         self.seg_side = ctk.CTkSegmentedButton(
             nav,
@@ -418,8 +449,9 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         )
         self.slot_menu.add_separator()
         self.slot_menu.add_command(label="Duplicate Card", command=self._on_duplicate_selected)
-        self.slot_menu.add_command(label="Move Earlier", command=lambda: self._on_move_selected(-1))
-        self.slot_menu.add_command(label="Move Later", command=lambda: self._on_move_selected(1))
+        self.slot_menu.add_command(label="Move Earlier (Ctrl+↑)", command=lambda: self._on_move_selected(-1))
+        self.slot_menu.add_command(label="Move Later (Ctrl+↓)", command=lambda: self._on_move_selected(1))
+        self.slot_menu.add_command(label="Move to Sheet #...", command=self._on_move_to_sheet)
         self.slot_menu.add_separator()
         self.slot_menu.add_command(label="Clear Slot (Make Empty)", command=self._on_clear_selected_slot)
         self.slot_menu.add_command(label="Remove Card", command=self._on_remove_selected)
@@ -926,8 +958,10 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         if not messagebox.askyesno("Clear Deck", "Remove all cards from the current deck?"):
             return
         self.cards.clear()
+        self.foil_sheets.clear()
         self.current_sheet_idx = 0
         self.selected_global_idx = None
+        self._last_preview_key = None
         self._refresh_all()
 
     def _on_pick_default_back(self) -> None:
@@ -939,6 +973,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             return
         self.config.default_back_path = path
         self.config.save()
+        self._last_preview_key = None
         self._update_default_back_thumb()
         self._update_inspector()
         self.refresh_preview()
@@ -948,7 +983,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         if p and Path(p).is_file():
             try:
                 img = load_upright_rgb(p)
-                img.thumbnail((46, 64), Image.Resampling.LANCZOS)
+                img.thumbnail((46, 64), Image.Resampling.BILINEAR)
                 self._default_back_ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
                 self.lbl_default_back_thumb.configure(image=self._default_back_ctk_img, text="")
                 self.lbl_default_back_name.configure(text=Path(p).name)
@@ -959,6 +994,51 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.lbl_default_back_thumb.configure(image=None, text="No\nBack")
         self.lbl_default_back_name.configure(text="Not selected")
 
+    # ------------------------------------------------------------------ Foil Sheet Toggle
+    def _on_toggle_current_sheet_foil(self) -> None:
+        idx = self.current_sheet_idx
+        if idx in self.foil_sheets:
+            self.foil_sheets.remove(idx)
+        else:
+            self.foil_sheets.add(idx)
+        self._last_preview_key = None
+        self._update_foil_status_ui()
+        # Update only the 7 rows belonging to this sheet (instant, no full rebuild!)
+        start = idx * CARDS_PER_SHEET
+        for i in range(start, min(len(self.cards), start + CARDS_PER_SHEET)):
+            self._refresh_single_list_row(i)
+        self.refresh_preview()
+
+    def _update_foil_status_ui(self) -> None:
+        num_sheets = len(chunk_deck_into_sheets(self.cards))
+        self.foil_sheets = {i for i in self.foil_sheets if 0 <= i < num_sheets}
+        is_curr_foil = self.current_sheet_idx in self.foil_sheets
+
+        if is_curr_foil:
+            self.btn_toggle_foil.configure(
+                text="★ FOIL Sheet (On)",
+                fg_color="#ca8a04",
+                hover_color="#a16207",
+            )
+        else:
+            self.btn_toggle_foil.configure(
+                text="☆ Mark Sheet as FOIL",
+                fg_color="gray32",
+                hover_color="#a16207",
+            )
+
+        if self.foil_sheets:
+            nums = ", ".join(f"P{i + 1}" for i in sorted(self.foil_sheets))
+            self.lbl_foil_count.configure(
+                text=f"★ Foil Sheets: {len(self.foil_sheets)} ({nums})",
+                fg_color="#ca8a04",
+            )
+        else:
+            self.lbl_foil_count.configure(
+                text="Foil Sheets: 0",
+                fg_color=("gray45", "gray30"),
+            )
+
     # ------------------------------------------------------------------ Card Selection & Actions
     def _get_selected_card(self) -> Optional[CardItem]:
         if self.selected_global_idx is None:
@@ -968,24 +1048,40 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         return None
 
     def _select_global_index(self, idx: int) -> None:
+        """O(1) instant card selection — updates 2 list rows and canvas selection box with zero rebuilds."""
         if not (0 <= idx < len(self.cards)):
             return
+        old_idx = self.selected_global_idx
+        old_sheet = self.current_sheet_idx
         self.selected_global_idx = idx
         self.current_sheet_idx = idx // CARDS_PER_SHEET
+
+        if old_idx is not None and old_idx != idx:
+            self._style_list_row(old_idx)
+        self._style_list_row(idx)
+
         self._update_inspector()
-        self._rebuild_card_list()
-        self.refresh_preview()
+        if self.current_sheet_idx != old_sheet:
+            self._update_foil_status_ui()
+            self.refresh_preview()
+        else:
+            self._draw_selection_overlay()
 
     def _on_use_default_back(self) -> None:
         card = self._get_selected_card()
-        if card is None:
+        if card is None or self.selected_global_idx is None:
             return
         card.custom_back_path = None
-        self._refresh_all()
+        self._last_preview_key = None
+        self._update_trim_counter()
+        self._update_deck_summary()
+        self._refresh_single_list_row(self.selected_global_idx)
+        self._update_inspector()
+        self.refresh_preview()
 
     def _on_assign_custom_back(self) -> None:
         card = self._get_selected_card()
-        if card is None or card.is_empty:
+        if card is None or card.is_empty or self.selected_global_idx is None:
             messagebox.showinfo("No Card Selected", "Select a non-empty card slot first.")
             return
         path = filedialog.askopenfilename(
@@ -995,14 +1091,23 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         if not path:
             return
         card.custom_back_path = path
-        self._refresh_all()
+        self._last_preview_key = None
+        self._update_trim_counter()
+        self._update_deck_summary()
+        self._refresh_single_list_row(self.selected_global_idx)
+        self._update_inspector()
+        self.refresh_preview()
 
     def _set_selected_bleed(self, mode: BleedMode) -> None:
         card = self._get_selected_card()
-        if card is None:
+        if card is None or self.selected_global_idx is None:
             return
         card.bleed_mode = mode
-        self._refresh_all()
+        self._last_preview_key = None
+        self._update_trim_counter()
+        self._refresh_single_list_row(self.selected_global_idx)
+        self._update_inspector()
+        self.refresh_preview()
 
     def _on_card_bleed_changed(self, value: str) -> None:
         mapping: dict[str, BleedMode] = {
@@ -1020,9 +1125,11 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.cards.insert(insert_at, dup)
         self.selected_global_idx = insert_at
         self.current_sheet_idx = insert_at // CARDS_PER_SHEET
+        self._last_preview_key = None
         self._refresh_all()
 
     def _on_move_selected(self, delta: int) -> None:
+        """O(1) instant adjacent card swap — updates only the 2 swapped list rows in-place."""
         if self.selected_global_idx is None:
             return
         idx = self.selected_global_idx
@@ -1032,15 +1139,53 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.cards[idx], self.cards[new_idx] = self.cards[new_idx], self.cards[idx]
         self.selected_global_idx = new_idx
         self.current_sheet_idx = new_idx // CARDS_PER_SHEET
+        self._last_preview_key = None
+
+        self._refresh_single_list_row(idx)
+        self._refresh_single_list_row(new_idx)
+        self._update_foil_status_ui()
+        self._update_inspector()
+        self.refresh_preview()
+
+    def _on_move_to_sheet(self) -> None:
+        """Quickly move the selected card directly to any target sheet (e.g. a FOIL sheet)."""
+        if self.selected_global_idx is None or not (0 <= self.selected_global_idx < len(self.cards)):
+            return
+        num_sheets = len(chunk_deck_into_sheets(self.cards))
+        foil_hint = ""
+        if self.foil_sheets:
+            foil_nums = ", ".join(str(i + 1) for i in sorted(self.foil_sheets))
+            foil_hint = f"\n(FOIL sheets: {foil_nums})"
+        target = simpledialog.askinteger(
+            "Move Card to Sheet",
+            f"Enter destination Sheet # (1 to {num_sheets}):{foil_hint}",
+            minvalue=1,
+            maxvalue=num_sheets,
+            initialvalue=self.current_sheet_idx + 1,
+            parent=self,
+        )
+        if target is None:
+            return
+        card = self.cards.pop(self.selected_global_idx)
+        dest_idx = min((target - 1) * CARDS_PER_SHEET, len(self.cards))
+        self.cards.insert(dest_idx, card)
+        self.selected_global_idx = dest_idx
+        self.current_sheet_idx = dest_idx // CARDS_PER_SHEET
+        self._last_preview_key = None
         self._refresh_all()
 
     def _on_clear_selected_slot(self) -> None:
         card = self._get_selected_card()
-        if card is None:
+        if card is None or self.selected_global_idx is None:
             return
         card.image_path = None
         card.custom_back_path = None
-        self._refresh_all()
+        self._last_preview_key = None
+        self._update_trim_counter()
+        self._update_deck_summary()
+        self._refresh_single_list_row(self.selected_global_idx)
+        self._update_inspector()
+        self.refresh_preview()
 
     def _on_remove_selected(self) -> None:
         if self.selected_global_idx is None or not (0 <= self.selected_global_idx < len(self.cards)):
@@ -1052,18 +1197,21 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         else:
             self.selected_global_idx = min(self.selected_global_idx, len(self.cards) - 1)
             self.current_sheet_idx = self.selected_global_idx // CARDS_PER_SHEET
+        self._last_preview_key = None
         self._refresh_all()
 
     # ------------------------------------------------------------------ Preview & Navigation
     def _on_prev_sheet(self) -> None:
         if self.current_sheet_idx > 0:
             self.current_sheet_idx -= 1
+            self._update_foil_status_ui()
             self.refresh_preview()
 
     def _on_next_sheet(self) -> None:
         sheets = chunk_deck_into_sheets(self.cards)
         if self.current_sheet_idx < len(sheets) - 1:
             self.current_sheet_idx += 1
+            self._update_foil_status_ui()
             self.refresh_preview()
 
     def _on_toggle_side(self, val: str) -> None:
@@ -1081,10 +1229,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
     def _select_slot_on_current_sheet(self, slot_idx: int) -> bool:
         global_idx = self.current_sheet_idx * CARDS_PER_SHEET + slot_idx
         if global_idx < len(self.cards):
-            self.selected_global_idx = global_idx
-            self._update_inspector()
-            self._rebuild_card_list()
-            self.refresh_preview()
+            self._select_global_index(global_idx)
             return True
         return False
 
@@ -1106,12 +1251,35 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             self.after_cancel(self._resize_after_id)
         self._resize_after_id = self.after(60, self.refresh_preview)
 
+    def _draw_selection_overlay(self) -> None:
+        """Draw the cyan selection box directly on the Tk canvas (0 ms, no PIL re-render)."""
+        self.preview_canvas.delete("sel_box")
+        if self.selected_global_idx is None:
+            return
+        if self.selected_global_idx // CARDS_PER_SHEET != self.current_sheet_idx:
+            return
+        slot_idx = self.selected_global_idx % CARDS_PER_SHEET
+        for hb in self.current_hitboxes:
+            if hb.slot_index == slot_idx:
+                self.preview_canvas.create_rectangle(
+                    self._preview_origin_x + hb.x0 - 2,
+                    self._preview_origin_y + hb.y0 - 2,
+                    self._preview_origin_x + hb.x1 + 2,
+                    self._preview_origin_y + hb.y1 + 2,
+                    outline="#00b4ff",
+                    width=3,
+                    tags="sel_box",
+                )
+                break
+
     def refresh_preview(self) -> None:
         sheets = chunk_deck_into_sheets(self.cards)
         self.current_sheet_idx = max(0, min(self.current_sheet_idx, len(sheets) - 1))
         sheet_cards = sheets[self.current_sheet_idx]
+        is_foil = self.current_sheet_idx in self.foil_sheets
 
-        self.lbl_sheet_info.configure(text=f"Sheet {self.current_sheet_idx + 1} of {len(sheets)}")
+        foil_lbl = "  ★ FOIL" if is_foil else ""
+        self.lbl_sheet_info.configure(text=f"Sheet {self.current_sheet_idx + 1} of {len(sheets)}{foil_lbl}")
         self.btn_prev_sheet.configure(state="normal" if self.current_sheet_idx > 0 else "disabled")
         self.btn_next_sheet.configure(
             state="normal" if self.current_sheet_idx < len(sheets) - 1 else "disabled"
@@ -1119,44 +1287,72 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         cw = max(300, self.preview_canvas.winfo_width())
         ch = max(400, self.preview_canvas.winfo_height())
-        # Fit 8.5 x 11 aspect ratio inside canvas with small padding
         avail_h = max(320, ch - 16)
         avail_w = max(240, cw - 16)
         target_h = min(avail_h, int(avail_w * (11.0 / 8.5)))
 
-        selected_slot_on_sheet: Optional[int] = None
-        if self.selected_global_idx is not None:
-            if self.selected_global_idx // CARDS_PER_SHEET == self.current_sheet_idx:
-                selected_slot_on_sheet = self.selected_global_idx % CARDS_PER_SHEET
-
-        rendered = render_sheet_preview(
-            template=self.template,
-            sheet_cards=sheet_cards,
-            config=self.config,
-            side=self.preview_side,
-            selected_slot_index=selected_slot_on_sheet,
-            preview_height=target_h,
-            thumb_cache=self.thumb_cache,
+        sheet_sig = tuple(
+            (c.image_path, c.custom_back_path, c.bleed_mode) if c else None for c in sheet_cards
         )
-        self.current_hitboxes = rendered.hitboxes
-        self._preview_tk_img = ImageTk.PhotoImage(rendered.image)
-
-        self.preview_canvas.delete("all")
-        self._preview_origin_x = max(0, (cw - rendered.image.width) // 2)
-        self._preview_origin_y = max(0, (ch - rendered.image.height) // 2)
-        self.preview_canvas.create_image(
-            self._preview_origin_x,
-            self._preview_origin_y,
-            anchor="nw",
-            image=self._preview_tk_img,
+        preview_key = (
+            self.current_sheet_idx,
+            self.preview_side,
+            target_h,
+            is_foil,
+            sheet_sig,
+            self.template.pdf_path if self.template else None,
+            self.config.default_back_path,
+            self.config.flip_mode,
+            self.config.back_x_offset_mm,
+            self.config.back_y_offset_mm,
+            self.config.back_bleed_expand_mm,
+            self.config.auto_trim_bleed,
+            self.config.manual_trim_mm,
+            self.config.card_width_mm,
+            self.config.card_height_mm,
+            self.config.card_gap_mm,
         )
 
-    # ------------------------------------------------------------------ Upright List & Inspector
+        if preview_key != self._last_preview_key:
+            rendered = render_sheet_preview(
+                template=self.template,
+                sheet_cards=sheet_cards,
+                config=self.config,
+                side=self.preview_side,
+                selected_slot_index=None,  # Drawn directly on tk.Canvas for 0ms clicks!
+                preview_height=target_h,
+                thumb_cache=self.thumb_cache,
+                is_foil=is_foil,
+            )
+            self.current_hitboxes = rendered.hitboxes
+            self._preview_tk_img = ImageTk.PhotoImage(rendered.image)
+            self._last_preview_key = preview_key
+
+            self.preview_canvas.delete("all")
+            self._preview_origin_x = max(0, (cw - rendered.image.width) // 2)
+            self._preview_origin_y = max(0, (ch - rendered.image.height) // 2)
+            self.preview_canvas.create_image(
+                self._preview_origin_x,
+                self._preview_origin_y,
+                anchor="nw",
+                image=self._preview_tk_img,
+                tags="sheet_img",
+            )
+
+        self._draw_selection_overlay()
+
+    # ------------------------------------------------------------------ Fast Upright List & Inspector
     def _refresh_all(self) -> None:
         self._update_trim_counter()
+        self._update_foil_status_ui()
         self._rebuild_card_list()
         self._update_inspector()
         self.refresh_preview()
+
+    def _update_deck_summary(self) -> None:
+        non_empty = sum(1 for c in self.cards if not c.is_empty)
+        dfc_count = sum(1 for c in self.cards if c.is_dfc)
+        self.lbl_deck_summary.configure(text=f"Deck: {non_empty} cards ({dfc_count} DFC)")
 
     def _update_trim_counter(self) -> None:
         count = 0
@@ -1179,96 +1375,172 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
                 count += 1
         self.lbl_trim_count.configure(text=f"Auto-Trimmed: {count} image(s)")
 
+    def _get_mini_thumb(self, image_path: Optional[str]) -> Optional[ImageTk.PhotoImage]:
+        if not image_path:
+            return None
+        cached = self._mini_thumb_cache.get(image_path)
+        if cached is not None:
+            return cached
+        base = self.thumb_cache.get_upright(image_path, max_side=64)
+        if base is None:
+            return None
+        thumb = base.copy()
+        thumb.thumbnail((28, 40), Image.Resampling.BILINEAR)
+        photo = ImageTk.PhotoImage(thumb)
+        if len(self._mini_thumb_cache) > 500:
+            self._mini_thumb_cache.clear()
+        self._mini_thumb_cache[image_path] = photo
+        return photo
+
+    def _row_colors(self, idx: int) -> tuple[str, str]:
+        """Return (bg_hex, fg_hex) for a deck list row based on selection and FOIL status."""
+        if idx == self.selected_global_idx:
+            return ("#1e3a8a", "#ffffff")
+        sheet_idx = idx // CARDS_PER_SHEET
+        if sheet_idx in self.foil_sheets:
+            return ("#3a2e0c", "#fde68a")
+        return ("#26262b", "#e4e4e7")
+
+    def _format_row_text(self, idx: int) -> str:
+        card = self.cards[idx]
+        sheet_idx = idx // CARDS_PER_SHEET
+        sheet_num = sheet_idx + 1
+        slot_num = idx % CARDS_PER_SHEET + 1
+        foil_prefix = "★" if sheet_idx in self.foil_sheets else ""
+
+        badges = []
+        if card.is_dfc:
+            badges.append("[DFC]")
+        if not card.is_empty and will_card_be_trimmed(
+            card.image_path,
+            card.bleed_mode,
+            self.config.auto_trim_bleed,
+            self.config.manual_trim_mm,
+        ):
+            badges.append("[TRIM]")
+        badge_str = (" " + " ".join(badges)) if badges else ""
+        return f"{foil_prefix}P{sheet_num}-S{slot_num}  {card.display_name[:20]}{badge_str}"
+
+    def _style_list_row(self, idx: int) -> None:
+        """Update only the background/font weight of a single row (O(1), < 0.2 ms)."""
+        if not (0 <= idx < len(self._list_rows)):
+            return
+        row, lbl_t, lbl_n, _btn_dup, _btn_del = self._list_rows[idx]
+        bg, fg = self._row_colors(idx)
+        is_sel = idx == self.selected_global_idx
+        row.configure(bg=bg)
+        lbl_t.configure(bg=bg)
+        lbl_n.configure(bg=bg, fg=fg, font=("Segoe UI", 9, "bold" if is_sel else "normal"))
+
+    def _refresh_single_list_row(self, idx: int) -> None:
+        """Update thumbnail, text, and colors of one row in-place without rebuilding the list."""
+        if not (0 <= idx < len(self._list_rows)) or not (0 <= idx < len(self.cards)):
+            return
+        card = self.cards[idx]
+        row, lbl_t, lbl_n, _btn_dup, _btn_del = self._list_rows[idx]
+        bg, fg = self._row_colors(idx)
+        is_sel = idx == self.selected_global_idx
+
+        row.configure(bg=bg)
+        photo = self._get_mini_thumb(card.image_path) if not card.is_empty else None
+        if photo is not None:
+            lbl_t.configure(image=photo, text="", bg=bg)
+        else:
+            lbl_t.configure(image="", text="—" if card.is_empty else "?", bg=bg, fg="#9ca3af")
+
+        lbl_n.configure(
+            text=self._format_row_text(idx),
+            bg=bg,
+            fg=fg,
+            font=("Segoe UI", 9, "bold" if is_sel else "normal"),
+        )
+
     def _rebuild_card_list(self) -> None:
+        """Build lightweight native Tk rows (100x faster than recreating hundreds of CTk canvases)."""
         for child in self.card_list_frame.winfo_children():
             child.destroy()
-        self._list_thumb_refs.clear()
-
-        non_empty = sum(1 for c in self.cards if not c.is_empty)
-        dfc_count = sum(1 for c in self.cards if c.is_dfc)
-        self.lbl_deck_summary.configure(
-            text=f"Deck: {non_empty} cards ({dfc_count} DFC)"
-        )
+        self._list_rows.clear()
+        self._update_deck_summary()
 
         if not self.cards:
             ctk.CTkLabel(
                 self.card_list_frame,
-                text="Load a folder of card images\nor click '+ Add Images' to begin.",
+                text="Load a folder of card images,\nimport a PDF, or click '+ Add Images'.",
                 text_color="gray60",
                 justify="center",
             ).grid(row=0, column=0, pady=30)
             return
 
         for idx, card in enumerate(self.cards):
+            bg, fg = self._row_colors(idx)
             is_sel = idx == self.selected_global_idx
-            sheet_num = idx // CARDS_PER_SHEET + 1
-            slot_num = idx % CARDS_PER_SHEET + 1
 
-            row = ctk.CTkFrame(
-                self.card_list_frame,
-                fg_color=("#1d4ed8", "#1e3a8a") if is_sel else ("gray85", "gray20"),
-                corner_radius=6,
-            )
-            row.grid(row=idx, column=0, sticky="ew", pady=2)
+            row = tk.Frame(self.card_list_frame, bg=bg, bd=0, highlightthickness=0, cursor="hand2")
+            row.grid(row=idx, column=0, sticky="ew", pady=1)
             row.grid_columnconfigure(1, weight=1)
 
-            # Upright mini thumbnail
-            if not card.is_empty and card.image_path:
-                base = self.thumb_cache.get_upright(card.image_path, max_side=60)
-                if base is not None:
-                    thumb = base.copy()
-                    thumb.thumbnail((30, 42), Image.Resampling.LANCZOS)
-                    ctk_thumb = ctk.CTkImage(light_image=thumb, dark_image=thumb, size=thumb.size)
-                    self._list_thumb_refs.append(ctk_thumb)
-                    lbl_t = ctk.CTkLabel(row, image=ctk_thumb, text="", width=32)
-                else:
-                    lbl_t = ctk.CTkLabel(row, text="?", width=32)
+            photo = self._get_mini_thumb(card.image_path) if not card.is_empty else None
+            if photo is not None:
+                lbl_t = tk.Label(row, image=photo, bg=bg, bd=0, width=30, height=40)
             else:
-                lbl_t = ctk.CTkLabel(row, text="—", width=32, text_color="gray55")
-            lbl_t.grid(row=0, column=0, padx=(6, 6), pady=4)
-            lbl_t.bind("<Button-1>", lambda _e, i=idx: self._select_global_index(i))
+                lbl_t = tk.Label(
+                    row,
+                    text="—" if card.is_empty else "?",
+                    bg=bg,
+                    fg="#9ca3af",
+                    bd=0,
+                    width=4,
+                    height=2,
+                )
+            lbl_t.grid(row=0, column=0, padx=(4, 5), pady=2)
 
-            badges = []
-            if card.is_dfc:
-                badges.append("[DFC]")
-            if not card.is_empty and will_card_be_trimmed(
-                card.image_path,
-                card.bleed_mode,
-                self.config.auto_trim_bleed,
-                self.config.manual_trim_mm,
-            ):
-                badges.append("[TRIM]")
-            badge_str = (" " + " ".join(badges)) if badges else ""
-
-            name_text = f"P{sheet_num}-S{slot_num}  {card.display_name[:22]}{badge_str}"
-            lbl_n = ctk.CTkLabel(
+            lbl_n = tk.Label(
                 row,
-                text=name_text,
+                text=self._format_row_text(idx),
+                bg=bg,
+                fg=fg,
                 anchor="w",
-                font=ctk.CTkFont(size=12, weight="bold" if is_sel else "normal"),
+                font=("Segoe UI", 9, "bold" if is_sel else "normal"),
+                bd=0,
             )
             lbl_n.grid(row=0, column=1, sticky="ew", padx=(0, 4))
-            lbl_n.bind("<Button-1>", lambda _e, i=idx: self._select_global_index(i))
-            row.bind("<Button-1>", lambda _e, i=idx: self._select_global_index(i))
 
-            ctk.CTkButton(
+            btn_dup = tk.Button(
                 row,
                 text="+1",
-                width=28,
-                height=24,
-                fg_color="gray35",
+                width=3,
+                bg="#3f3f46",
+                fg="#ffffff",
+                activebackground="#52525b",
+                activeforeground="#ffffff",
+                relief="flat",
+                bd=0,
+                font=("Segoe UI", 8),
+                cursor="hand2",
                 command=lambda i=idx: (self._select_global_index(i), self._on_duplicate_selected()),
-            ).grid(row=0, column=2, padx=2)
+            )
+            btn_dup.grid(row=0, column=2, padx=2, pady=4)
 
-            ctk.CTkButton(
+            btn_del = tk.Button(
                 row,
                 text="✕",
-                width=26,
-                height=24,
-                fg_color="#7f1d1d",
-                hover_color="#991b1b",
+                width=2,
+                bg="#7f1d1d",
+                fg="#ffffff",
+                activebackground="#991b1b",
+                activeforeground="#ffffff",
+                relief="flat",
+                bd=0,
+                font=("Segoe UI", 8),
+                cursor="hand2",
                 command=lambda i=idx: (self._select_global_index(i), self._on_remove_selected()),
-            ).grid(row=0, column=3, padx=(0, 6))
+            )
+            btn_del.grid(row=0, column=3, padx=(0, 4), pady=4)
+
+            for w in (row, lbl_t, lbl_n):
+                w.bind("<Button-1>", lambda _e, i=idx: self._select_global_index(i))
+
+            self._list_rows.append((row, lbl_t, lbl_n, btn_dup, btn_del))
 
     def _update_inspector(self) -> None:
         card = self._get_selected_card()
@@ -1382,6 +1654,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.lbl_export_status.configure(text="Starting 600 DPI export...")
 
         cards_snapshot = list(self.cards)
+        foil_snapshot = set(self.foil_sheets)
         template_ref = self.template
 
         def _progress(step: int, total: int, msg: str) -> None:
@@ -1396,6 +1669,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
                     config=self.config,
                     output_dir=out_dir,
                     progress_cb=_progress,
+                    foil_sheets=foil_snapshot,
                 )
                 self.after(0, lambda: self._on_export_complete(res))
             except Exception as exc:
@@ -1415,11 +1689,22 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             text=f"Done! {res.page_count} sheet(s), {res.total_cards_placed} cards exported."
         )
         png_note = f"\nPNG files saved: {len(res.png_paths)}" if res.png_paths else ""
+        foil_note = ""
+        if res.foil_sheet_numbers:
+            nums = ", ".join(str(n) for n in res.foil_sheet_numbers)
+            foil_note = f"\n★ FOIL Sheets: {nums}"
+            if res.foil_fronts_pdf:
+                foil_note += f"\n   Foil Fronts PDF: {res.foil_fronts_pdf.name}"
+            if res.standard_fronts_pdf:
+                foil_note += f"\n   Standard Fronts PDF: {res.standard_fronts_pdf.name}"
+            if res.foil_summary_txt:
+                foil_note += f"\n   Foil List: {res.foil_summary_txt.name}"
+
         messagebox.showinfo(
             "600 DPI Export Complete",
             f"Exported {res.page_count} sheet(s) ({res.total_cards_placed} cards) at 600 DPI:\n\n"
             f"Fronts PDF: {res.fronts_pdf.name}\n"
-            f"Backs PDF:  {res.backs_pdf.name}{png_note}\n\n"
+            f"Backs PDF:  {res.backs_pdf.name}{foil_note}{png_note}\n\n"
             f"Auto-trimmed fronts: {res.trimmed_front_count} | custom backs: {res.trimmed_back_count}\n"
             f"Output folder:\n{res.fronts_pdf.parent}",
         )

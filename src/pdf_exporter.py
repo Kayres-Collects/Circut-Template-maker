@@ -38,6 +38,10 @@ class ExportResult:
     trimmed_front_count: int
     trimmed_back_count: int
     png_paths: list[Path]
+    foil_sheet_numbers: list[int]  # 1-based sheet numbers marked FOIL
+    foil_fronts_pdf: Optional[Path] = None
+    standard_fronts_pdf: Optional[Path] = None
+    foil_summary_txt: Optional[Path] = None
 
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -186,12 +190,16 @@ def compose_back_sheet(
     return canvas, trimmed_backs
 
 
-def _append_lossless_page(doc: fitz.Document, image_rgb: Image.Image) -> None:
-    """Append a 600 DPI RGB image as a lossless US Letter (8.5 x 11 in) PDF page."""
+def _append_lossless_png_stream(doc: fitz.Document, png_bytes: bytes) -> None:
+    """Append pre-encoded PNG bytes as a lossless US Letter (8.5 x 11 in) PDF page."""
+    page = doc.new_page(width=US_LETTER_W_PT, height=US_LETTER_H_PT)
+    page.insert_image(page.rect, stream=png_bytes)
+
+
+def _encode_png_bytes(image_rgb: Image.Image) -> bytes:
     buf = io.BytesIO()
     image_rgb.save(buf, format="PNG", compress_level=3)
-    page = doc.new_page(width=US_LETTER_W_PT, height=US_LETTER_H_PT)
-    page.insert_image(page.rect, stream=buf.getvalue())
+    return buf.getvalue()
 
 
 def export_deck_pdfs(
@@ -200,44 +208,67 @@ def export_deck_pdfs(
     config: AppConfig,
     output_dir: Path | str,
     progress_cb: Optional[ProgressCallback] = None,
+    foil_sheets: Optional[set[int]] = None,
 ) -> ExportResult:
-    """Export lossless 600 DPI fronts_600dpi.pdf and backs_600dpi.pdf (plus optional PNGs)."""
+    """Export lossless 600 DPI fronts_600dpi.pdf and backs_600dpi.pdf (plus optional PNGs & foil splits)."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     sheets = chunk_deck_into_sheets(cards)
     num_sheets = len(sheets)
-    total_steps = num_sheets * 2 + 2  # fronts + backs + 2 PDF saves
+    valid_foil_indices = sorted(i for i in (foil_sheets or set()) if 0 <= i < num_sheets)
+    foil_set = set(valid_foil_indices)
+    has_foil = len(foil_set) > 0
+
+    total_steps = num_sheets * 2 + 2
     step = 0
 
     fronts_doc = fitz.open()
     backs_doc = fitz.open()
+    foil_fronts_doc = fitz.open() if has_foil else None
+    std_fronts_doc = fitz.open() if has_foil else None
+
     png_paths: list[Path] = []
     total_placed = 0
     total_trimmed_fronts = 0
     total_trimmed_backs = 0
+    foil_fronts_pdf: Optional[Path] = None
+    standard_fronts_pdf: Optional[Path] = None
+    foil_summary_txt: Optional[Path] = None
 
     try:
-        for sheet_idx, sheet_cards in enumerate(sheets, start=1):
+        for zero_idx, sheet_cards in enumerate(sheets):
+            sheet_num = zero_idx + 1
+            is_foil = zero_idx in foil_set
+            foil_tag = "_FOIL" if is_foil else ""
+
             if progress_cb:
-                progress_cb(step, total_steps, f"Rendering Front Sheet {sheet_idx}/{num_sheets} at 600 DPI...")
+                label = " [FOIL]" if is_foil else ""
+                progress_cb(step, total_steps, f"Rendering Front Sheet {sheet_num}/{num_sheets}{label} at 600 DPI...")
             front_img, placed, trimmed_f = compose_front_sheet(template, sheet_cards, config)
             total_placed += placed
             total_trimmed_fronts += trimmed_f
-            _append_lossless_page(fronts_doc, front_img)
+            front_png = _encode_png_bytes(front_img)
+            _append_lossless_png_stream(fronts_doc, front_png)
+            if has_foil:
+                if is_foil and foil_fronts_doc is not None:
+                    _append_lossless_png_stream(foil_fronts_doc, front_png)
+                elif not is_foil and std_fronts_doc is not None:
+                    _append_lossless_png_stream(std_fronts_doc, front_png)
             if config.export_pngs:
-                p = out_dir / f"front_page_{sheet_idx:02d}_600dpi.png"
+                p = out_dir / f"front_page_{sheet_num:02d}{foil_tag}_600dpi.png"
                 front_img.save(p, format="PNG", dpi=(template.dpi, template.dpi))
                 png_paths.append(p)
             step += 1
 
             if progress_cb:
-                progress_cb(step, total_steps, f"Rendering Back Sheet {sheet_idx}/{num_sheets} at 600 DPI...")
+                progress_cb(step, total_steps, f"Rendering Back Sheet {sheet_num}/{num_sheets} at 600 DPI...")
             back_img, trimmed_b = compose_back_sheet(template, sheet_cards, config)
             total_trimmed_backs += trimmed_b
-            _append_lossless_page(backs_doc, back_img)
+            back_png = _encode_png_bytes(back_img)
+            _append_lossless_png_stream(backs_doc, back_png)
             if config.export_pngs:
-                p = out_dir / f"back_page_{sheet_idx:02d}_600dpi.png"
+                p = out_dir / f"back_page_{sheet_num:02d}{foil_tag}_600dpi.png"
                 back_img.save(p, format="PNG", dpi=(template.dpi, template.dpi))
                 png_paths.append(p)
             step += 1
@@ -255,11 +286,33 @@ def export_deck_pdfs(
         backs_doc.save(str(backs_pdf), deflate=True)
         step += 1
 
+        if has_foil:
+            if foil_fronts_doc is not None and len(foil_fronts_doc) > 0:
+                foil_fronts_pdf = out_dir / "fronts_foil_600dpi.pdf"
+                foil_fronts_doc.save(str(foil_fronts_pdf), deflate=True)
+            if std_fronts_doc is not None and len(std_fronts_doc) > 0:
+                standard_fronts_pdf = out_dir / "fronts_standard_600dpi.pdf"
+                std_fronts_doc.save(str(standard_fronts_pdf), deflate=True)
+
+            lines = ["FOIL SHEETS SUMMARY", "===================", ""]
+            for fi in valid_foil_indices:
+                lines.append(f"Sheet {fi + 1} (FOIL):")
+                for slot_i, card in enumerate(sheets[fi], start=1):
+                    name = card.display_name if (card and not card.is_empty) else "(Empty Slot)"
+                    lines.append(f"  Slot {slot_i}: {name}")
+                lines.append("")
+            foil_summary_txt = out_dir / "foil_sheets_summary.txt"
+            foil_summary_txt.write_text("\n".join(lines), encoding="utf-8")
+
         if progress_cb:
             progress_cb(total_steps, total_steps, "Export complete!")
     finally:
         fronts_doc.close()
         backs_doc.close()
+        if foil_fronts_doc is not None:
+            foil_fronts_doc.close()
+        if std_fronts_doc is not None:
+            std_fronts_doc.close()
 
     return ExportResult(
         fronts_pdf=fronts_pdf,
@@ -269,4 +322,8 @@ def export_deck_pdfs(
         trimmed_front_count=total_trimmed_fronts,
         trimmed_back_count=total_trimmed_backs,
         png_paths=png_paths,
+        foil_sheet_numbers=[i + 1 for i in valid_foil_indices],
+        foil_fronts_pdf=foil_fronts_pdf,
+        standard_fronts_pdf=standard_fronts_pdf,
+        foil_summary_txt=foil_summary_txt,
     )
