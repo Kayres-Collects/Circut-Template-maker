@@ -97,15 +97,18 @@ def test_feature1_master_svg_generator(tmp_path: Path) -> None:
     res = generate_master_svg(svg_path, card_width_mm=62.7, card_height_mm=87.6, gap_mm=0.5)
 
     assert svg_path.is_file()
-    # Tightly fitted to 7 cards (NOT 8.5 x 11 in)
+    # Overall SVG page is 8.5 x 11 in US Letter
+    assert res.page_width_in == 8.5
+    assert res.page_height_in == 11.0
+    # 7-card group fits cleanly inside Cricut's Print Then Cut perimeter
     assert abs(res.width_in - (189.1 / 25.4)) < 1e-4
     assert abs(res.height_in - (238.9 / 25.4)) < 1e-4
-    assert res.width_in < 8.0 and res.height_in < 10.0
 
     tree = ET.parse(svg_path)
     root = tree.getroot()
-    assert root.attrib["width"].endswith("in")
-    assert root.attrib["height"].endswith("in")
+    assert root.attrib["width"] == "8.5000in"
+    assert root.attrib["height"] == "11.0000in"
+    assert root.attrib["viewBox"] == "0 0 612.0000 792.0000"
 
     ns = {"svg": "http://www.w3.org/2000/svg"}
     rects = root.findall("svg:rect", ns)
@@ -115,6 +118,9 @@ def test_feature1_master_svg_generator(tmp_path: Path) -> None:
         assert r.attrib["fill"] == "#000000"
         assert r.attrib["rx"] == "0"
         assert r.attrib["ry"] == "0"
+        # Centered inside 8.5 x 11 in (not flush against 0,0)
+        assert float(r.attrib["x"]) > 20.0
+        assert float(r.attrib["y"]) > 20.0
 
     # First rect is sideways (w > h), next 6 are upright (h > w)
     assert float(rects[0].attrib["width"]) > float(rects[0].attrib["height"])

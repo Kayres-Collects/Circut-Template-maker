@@ -827,10 +827,10 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             messagebox.showinfo(
                 "Master SVG Exported",
                 f"Saved:\n{res.output_path}\n\n"
-                f"Expected Dimensions in Cricut Design Space:\n"
-                f"  Width:  {res.width_in:.2f} in  ({res.width_mm:.2f} mm)\n"
-                f"  Height: {res.height_in:.2f} in  ({res.height_mm:.2f} mm)\n\n"
-                "Verify these exact Width x Height numbers in Cricut Design Space,\n"
+                f"SVG Page Size:      {res.page_width_in:.2f} in x {res.page_height_in:.2f} in (US Letter)\n"
+                f"7-Card Group Size:  {res.width_in:.2f} in x {res.height_in:.2f} in ({res.width_mm:.2f} x {res.height_mm:.2f} mm)\n\n"
+                "The 7 black card rectangles are centered inside the 8.5 x 11 in page.\n"
+                "Upload to Cricut Design Space, verify the 7-card group dimensions,\n"
                 "set to Print Then Cut, and print to 'Microsoft Print to PDF'\n"
                 "to create your reusable cricut_template.pdf.",
             )
