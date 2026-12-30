@@ -66,19 +66,17 @@ def render_pdf_page_rgb(pdf_path: Path | str, dpi: int = TARGET_DPI, page_index:
         return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
 
-def detect_seven_slots(template_rgb: Image.Image) -> list[DetectedSlot]:
-    """Detect the 7 solid black card rectangles and ignore the 4 L-shaped corner sensor marks.
+def detect_six_slots(template_rgb: Image.Image) -> list[DetectedSlot]:
+    """Detect the 6 solid black card rectangles (2x3 upright grid) and ignore the 4 L-shaped corner sensor marks.
 
-    Returns 7 DetectedSlot objects sorted in reading order:
-      - Slot 1 (index 0): Top sideways box (w > h)
-      - Slots 2-4 (indices 1..3): Middle row upright boxes (h > w), left-to-right
-      - Slots 5-7 (indices 4..6): Bottom row upright boxes (h > w), left-to-right
+    Returns 6 DetectedSlot objects sorted in reading order:
+      - Slots 1-3 (indices 0..2): Top row upright boxes, left-to-right
+      - Slots 4-6 (indices 3..5): Bottom row upright boxes, left-to-right
     """
     page_w, page_h = template_rgb.size
     page_area = float(page_w * page_h)
 
     gray = np.asarray(template_rgb.convert("L"), dtype=np.uint8)
-    # Dark pixels (black boxes + black registration marks) become 255
     binary = (gray < 128).astype(np.uint8) * 255
 
     num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
@@ -107,37 +105,27 @@ def detect_seven_slots(template_rgb: Image.Image) -> list[DetectedSlot]:
             continue
 
         aspect = w / float(h)
-        if not (0.45 <= aspect <= 2.2):
+        if not (0.45 <= aspect <= 1.05):
             continue
 
         candidates.append((x, y, w, h, area))
 
-    if len(candidates) > 7:
-        # Keep the 7 largest solid rectangular regions
+    if len(candidates) > 6:
         candidates.sort(key=lambda c: c[4], reverse=True)
-        candidates = candidates[:7]
+        candidates = candidates[:6]
 
-    if len(candidates) != 7:
+    if len(candidates) != 6:
         raise TemplateDetectionError(
-            f"Expected 7 solid black card rectangles, but detected {len(candidates)}. "
-            "Make sure you printed the 7-card master SVG from Cricut Design Space without bleed/borders."
+            f"Expected 6 solid black card rectangles (2x3 layout), but detected {len(candidates)}. "
+            "Make sure you printed the 6-card master SVG from Cricut Design Space (Flattened, Add Bleed OFF)."
         )
 
-    sideways = [c for c in candidates if c[2] > c[3]]
-    upright = [c for c in candidates if c[3] >= c[2]]
+    # Sort into top row (3 smallest y) and bottom row (3 largest y), each left-to-right
+    candidates.sort(key=lambda c: c[1])
+    top_row = sorted(candidates[:3], key=lambda c: c[0])
+    bottom_row = sorted(candidates[3:], key=lambda c: c[0])
 
-    if len(sideways) != 1 or len(upright) != 6:
-        raise TemplateDetectionError(
-            f"Expected 1 top sideways box and 6 upright boxes, but found "
-            f"{len(sideways)} sideways and {len(upright)} upright."
-        )
-
-    # Sort upright boxes into middle row (3 smallest y) and bottom row (3 largest y)
-    upright.sort(key=lambda c: c[1])
-    middle_row = sorted(upright[:3], key=lambda c: c[0])
-    bottom_row = sorted(upright[3:], key=lambda c: c[0])
-
-    ordered_raw = [sideways[0], *middle_row, *bottom_row]
+    ordered_raw = [*top_row, *bottom_row]
     return [
         DetectedSlot(index=idx, x=x, y=y, w=w, h=h)
         for idx, (x, y, w, h, _area) in enumerate(ordered_raw)
@@ -149,7 +137,7 @@ def build_marks_only_overlay(
     slots: list[DetectedSlot],
     mask_margin_px: int = 3,
 ) -> Image.Image:
-    """Create a 600 DPI registration-marks-only image by whitening the 7 detected card boxes.
+    """Create a 600 DPI registration-marks-only image by whitening the 6 detected card boxes.
 
     A small margin (default 3 px = ~0.12 mm at 600 DPI) removes any anti-aliased edge
     pixels around the black card rectangles while leaving the 4 corner sensor marks untouched.
@@ -168,10 +156,10 @@ def build_marks_only_overlay(
 
 
 def load_cricut_template(pdf_path: Path | str, dpi: int = TARGET_DPI) -> LoadedTemplate:
-    """Render cricut_template.pdf at 600 DPI, detect all 7 slots, and extract the marks overlay."""
+    """Render cricut_template.pdf at 600 DPI, detect all 6 slots, and extract the marks overlay."""
     path = Path(pdf_path)
     rendered = render_pdf_page_rgb(path, dpi=dpi, page_index=0)
-    slots = detect_seven_slots(rendered)
+    slots = detect_six_slots(rendered)
     overlay = build_marks_only_overlay(rendered, slots, mask_margin_px=3)
     return LoadedTemplate(
         pdf_path=path,

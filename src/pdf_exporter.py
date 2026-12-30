@@ -63,21 +63,21 @@ def draw_foil_star_in_whitespace(
     slots: Sequence[DetectedSlot],
     scale: float = 1.0,
 ) -> None:
-    """Draw a crisp 5-point star in the open white void to the left of the top sideways card.
+    """Draw a crisp 5-point star centered in the open white margin above the top-middle card (Slot 2).
 
-    This spot sits ~1 inch away from the top-left Cricut corner sensor mark and well clear
-    of all 7 card cut boxes, so it never interferes with Print Then Cut scanning.
+    On the 2x3 layout, this spot sits ~3 inches clear of both top corner sensor marks and
+    well above the card cut boxes, so it never interferes with Print Then Cut scanning.
     """
     if len(slots) < 2:
         return
-    top_slot = slots[0]       # Top sideways card (centered)
-    mid_left = slots[1]       # Middle row leftmost card
+    top_mid = slots[1]  # Top-middle card (Slot 2)
 
-    # Center of the open white void above mid_left and to the left of top_slot
-    cx = int(round(((mid_left.x + top_slot.x) / 2.0) * scale))
-    cy = int(round((top_slot.y + top_slot.h / 2.0) * scale))
+    cx = int(round((top_mid.x + top_mid.w / 2.0) * scale))
+    # Place star cleanly in the upper white margin above the top row
+    top_margin_px = top_mid.y * scale
+    cy = int(round(max(24.0 * scale, top_margin_px * 0.55)))
 
-    outer_r = max(12.0, min(top_slot.w, top_slot.h) * 0.11 * scale)
+    outer_r = max(12.0, min(top_mid.w, top_mid.h) * 0.10 * scale)
     inner_r = outer_r * 0.42
 
     pts: list[tuple[float, float]] = []

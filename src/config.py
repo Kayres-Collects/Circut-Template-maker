@@ -33,7 +33,7 @@ class AppConfig:
     # Feature 1: Master SVG geometry (mm)
     card_width_mm: float = 62.7
     card_height_mm: float = 87.6
-    card_gap_mm: float = 0.5
+    card_gap_mm: float = 0.4
 
     # Feature 4: Back-page alignment & tolerances
     flip_mode: FlipMode = "short_edge"  # "short_edge" (No-Rotate) or "long_edge" (Book Flip)

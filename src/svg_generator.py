@@ -1,4 +1,4 @@
-"""Feature 1: One-Time 7-Card Cricut Joy Xtra Master SVG Generator (8.5 x 11 in US Letter)."""
+"""Feature 1: One-Time 6-Card (2x3 Upright) Cricut Joy Xtra Master SVG Generator."""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ US_LETTER_H_MM = US_LETTER_H_IN * MM_PER_INCH  # 279.4 mm
 
 @dataclass(frozen=True)
 class SvgExportResult:
-    """Metadata returned after generating the 7-card master SVG."""
+    """Metadata returned after generating the 6-card master SVG."""
 
     output_path: Path
     page_width_in: float
     page_height_in: float
-    width_in: float   # 7-card group bounding box width (in)
-    height_in: float  # 7-card group bounding box height (in)
+    width_in: float   # 6-card group bounding box width (in)
+    height_in: float  # 6-card group bounding box height (in)
     width_mm: float
     height_mm: float
     card_width_mm: float
@@ -32,14 +32,13 @@ class SvgExportResult:
 def compute_svg_layout_mm(
     card_width_mm: float = 62.7,
     card_height_mm: float = 87.6,
-    gap_mm: float = 0.5,
+    gap_mm: float = 0.4,
 ) -> tuple[float, float, list[tuple[str, float, float, float, float]]]:
-    """Compute 7-card T-shape bounding box and 7 sharp-cornered rectangles in mm (origin at 0,0).
+    """Compute 6-card (2 rows x 3 upright columns) bounding box and sharp-cornered rectangles in mm.
 
-    Layout (T-Shape):
-      - Slot 1 (Top): 1 sideways rectangle (card_height_mm x card_width_mm), horizontally centered.
-      - Slots 2-4 (Middle): 3 upright rectangles (card_width_mm x card_height_mm) side-by-side.
-      - Slots 5-7 (Bottom): 3 upright rectangles (card_width_mm x card_height_mm) side-by-side.
+    Default (62.7 x 87.6 mm cards, 0.4 mm gap):
+      - Width:  188.9 mm (7.437 in <= 7.44 in Cricut US Letter Print Then Cut limit)
+      - Height: 175.6 mm (6.913 in, well clear of all 4 corner sensor marks)
 
     Returns:
       (layout_w_mm, layout_h_mm, [(id, x_mm, y_mm, w_mm, h_mm), ...])
@@ -49,33 +48,21 @@ def compute_svg_layout_mm(
     if gap_mm < 0:
         raise ValueError("Card gap cannot be negative.")
 
-    row_w_mm = 3.0 * card_width_mm + 2.0 * gap_mm
-    top_w_mm = card_height_mm
-    top_h_mm = card_width_mm
-
-    total_w_mm = max(row_w_mm, top_w_mm)
-    total_h_mm = top_h_mm + gap_mm + card_height_mm + gap_mm + card_height_mm
+    total_w_mm = 3.0 * card_width_mm + 2.0 * gap_mm
+    total_h_mm = 2.0 * card_height_mm + gap_mm
 
     rects: list[tuple[str, float, float, float, float]] = []
 
-    # Slot 1: Top sideways card, centered horizontally
-    top_x = (total_w_mm - top_w_mm) / 2.0
-    rects.append(("slot_1_top_sideways", top_x, 0.0, top_w_mm, top_h_mm))
+    # Top row (Slots 1-3, left to right)
+    for c in range(3):
+        x = c * (card_width_mm + gap_mm)
+        rects.append((f"slot_{c + 1}_top_{c + 1}", x, 0.0, card_width_mm, card_height_mm))
 
-    # Horizontal offset for the 3-card rows (0.0 for standard card aspect ratios)
-    row_x_start = (total_w_mm - row_w_mm) / 2.0
-
-    # Slots 2-4: Middle row, left to right
-    mid_y = top_h_mm + gap_mm
-    for i in range(3):
-        x = row_x_start + i * (card_width_mm + gap_mm)
-        rects.append((f"slot_{i + 2}_mid_{i + 1}", x, mid_y, card_width_mm, card_height_mm))
-
-    # Slots 5-7: Bottom row, left to right
-    bot_y = mid_y + card_height_mm + gap_mm
-    for i in range(3):
-        x = row_x_start + i * (card_width_mm + gap_mm)
-        rects.append((f"slot_{i + 5}_bot_{i + 1}", x, bot_y, card_width_mm, card_height_mm))
+    # Bottom row (Slots 4-6, left to right)
+    bot_y = card_height_mm + gap_mm
+    for c in range(3):
+        x = c * (card_width_mm + gap_mm)
+        rects.append((f"slot_{c + 4}_bot_{c + 1}", x, bot_y, card_width_mm, card_height_mm))
 
     return total_w_mm, total_h_mm, rects
 
@@ -84,13 +71,12 @@ def generate_master_svg(
     output_path: Path | str,
     card_width_mm: float = 62.7,
     card_height_mm: float = 87.6,
-    gap_mm: float = 0.5,
+    gap_mm: float = 0.4,
 ) -> SvgExportResult:
-    """Export an 8.5 x 11 in US Letter SVG with the 7 sharp-cornered black card boxes centered inside.
+    """Export an 8.5 x 11 in US Letter SVG with 6 sharp-cornered upright black card boxes centered inside.
 
-    Uses explicit US Letter inch dimensions (width="8.5000in" height="11.0000in") and a matching
-    72-DPI viewBox (0 0 612.0000 792.0000), placing ONLY the 7 card rectangles centered within
-    the printable area so everything aligns cleanly with Cricut's Print Then Cut perimeter.
+    Fits comfortably inside Cricut Joy Xtra's US Letter Print Then Cut printable zone
+    (7.44 in x 6.91 in) with full clearance around all 4 corner registration marks.
     """
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +90,7 @@ def generate_master_svg(
     layout_w_in = layout_w_mm / MM_PER_INCH
     layout_h_in = layout_h_mm / MM_PER_INCH
 
-    # Center the 7-card group inside the 8.5 x 11 in US Letter page
+    # Center the 6-card 2x3 grid inside the 8.5 x 11 in US Letter page
     offset_x_mm = max(0.0, (US_LETTER_W_MM - layout_w_mm) / 2.0)
     offset_y_mm = max(0.0, (US_LETTER_H_MM - layout_h_mm) / 2.0)
 
@@ -129,7 +115,7 @@ def generate_master_svg(
         f'<svg xmlns="http://www.w3.org/2000/svg" version="1.1"\n'
         f'     width="{US_LETTER_W_IN:.4f}in" height="{US_LETTER_H_IN:.4f}in"\n'
         f'     viewBox="0 0 {vb_w:.4f} {vb_h:.4f}">\n'
-        f"  <!-- Cricut Joy Xtra 7-Card Master Template on US Letter 8.5 x 11 in "
+        f"  <!-- Cricut Joy Xtra 6-Card (2x3) Master Template on US Letter 8.5 x 11 in "
         f"({card_width_mm:.2f} x {card_height_mm:.2f} mm cards, {gap_mm:.2f} mm gap) -->\n"
         + "\n".join(rect_lines)
         + "\n</svg>\n"

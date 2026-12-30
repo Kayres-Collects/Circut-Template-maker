@@ -30,11 +30,9 @@ class DetectedSlot:
 
     @property
     def label(self) -> str:
-        if self.index == 0:
-            return "Slot 1 (Top Sideways)"
-        if 1 <= self.index <= 3:
-            return f"Slot {self.index + 1} (Mid {self.index})"
-        return f"Slot {self.index + 1} (Bot {self.index - 3})"
+        if 0 <= self.index <= 2:
+            return f"Slot {self.index + 1} (Top {self.index + 1})"
+        return f"Slot {self.index + 1} (Bot {self.index - 2})"
 
 
 @dataclass
@@ -68,7 +66,7 @@ class CardItem:
         )
 
 
-CARDS_PER_SHEET = 7
+CARDS_PER_SHEET = 6
 
 
 @dataclass

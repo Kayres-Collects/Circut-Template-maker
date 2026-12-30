@@ -107,7 +107,7 @@ class SvgSettingsDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             frame,
-            text="Default: 62.70 x 87.60 mm with 0.50 mm gap (MTG / Standard TCG).",
+            text="Default: 62.70 x 87.60 mm with 0.40 mm gap (6-card 2x3 = 7.44 x 6.91 in).",
             font=ctk.CTkFont(size=11),
             text_color=("gray40", "gray65"),
         ).pack(anchor="w", pady=(8, 12))
@@ -120,7 +120,7 @@ class SvgSettingsDialog(ctk.CTkToplevel):
     def _reset(self) -> None:
         self.var_w.set("62.70")
         self.var_h.set("87.60")
-        self.var_gap.set("0.50")
+        self.var_gap.set("0.40")
 
     def _save(self) -> None:
         try:
@@ -278,7 +278,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
         ctk.CTkButton(
             btn_box,
-            text="Export 7-Card Cricut SVG Template",
+            text="Export 6-Card Cricut SVG Template",
             fg_color="#2563eb",
             hover_color="#1d4ed8",
             command=self._on_export_master_svg,
@@ -810,8 +810,8 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
     # ------------------------------------------------------------------ Feature 1 & 2: SVG & Template PDF
     def _on_export_master_svg(self) -> None:
         dest = filedialog.asksaveasfilename(
-            title="Save 7-Card Cricut Master SVG",
-            initialfile="cricut_7card_master.svg",
+            title="Save 6-Card Cricut Master SVG",
+            initialfile="cricut_6card_master.svg",
             defaultextension=".svg",
             filetypes=[("SVG Files", "*.svg")],
         )
@@ -828,10 +828,10 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
                 "Master SVG Exported",
                 f"Saved:\n{res.output_path}\n\n"
                 f"SVG Page Size:      {res.page_width_in:.2f} in x {res.page_height_in:.2f} in (US Letter)\n"
-                f"7-Card Group Size:  {res.width_in:.2f} in x {res.height_in:.2f} in ({res.width_mm:.2f} x {res.height_mm:.2f} mm)\n\n"
-                "The 7 black card rectangles are centered inside the 8.5 x 11 in page.\n"
-                "Upload to Cricut Design Space, verify the 7-card group dimensions,\n"
-                "set to Print Then Cut, and print to 'Microsoft Print to PDF'\n"
+                f"6-Card Group Size:  {res.width_in:.2f} in x {res.height_in:.2f} in ({res.width_mm:.2f} x {res.height_mm:.2f} mm)\n\n"
+                "The 6 upright black card rectangles (2x3) are centered inside the 8.5 x 11 in page.\n"
+                "Upload to Cricut Design Space, select all 6 boxes -> click Flatten,\n"
+                "and print to 'Microsoft Print to PDF' (Add Bleed OFF)\n"
                 "to create your reusable cricut_template.pdf.",
             )
         except Exception as exc:
@@ -848,7 +848,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
 
     def _load_template_async(self, pdf_path: str, silent_error: bool = False) -> None:
         self.lbl_template_status.configure(
-            text="Detecting 7 boxes @ 600 DPI...", fg_color=("#2563eb", "#1d4ed8")
+            text="Detecting 6 boxes @ 600 DPI...", fg_color=("#2563eb", "#1d4ed8")
         )
 
         def _worker() -> None:
@@ -865,7 +865,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.config.template_pdf_path = str(loaded.pdf_path)
         self.config.save()
         self.lbl_template_status.configure(
-            text=f"Template Ready: {loaded.pdf_path.name} (7 slots @ {loaded.dpi} DPI)",
+            text=f"Template Ready: {loaded.pdf_path.name} (6 slots @ {loaded.dpi} DPI)",
             fg_color=("#15803d", "#166534"),
         )
         self.invalidate_all_sheet_previews()
@@ -1192,7 +1192,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             open_slots = CARDS_PER_SHEET - s.card_count
             star = " ★FOIL" if s.is_foil else ""
             if open_slots > 0 or s.is_foil:
-                summary_lines.append(f"  Sheet {i + 1}{star}: {s.card_count}/7 ({open_slots} open)")
+                summary_lines.append(f"  Sheet {i + 1}{star}: {s.card_count}/{CARDS_PER_SHEET} ({open_slots} open)")
         avail_hint = ("\n\nSheets with open slots / FOIL:\n" + "\n".join(summary_lines[:10])) if summary_lines else ""
 
         default_sheet = (self.primary_coord[0] + 1) if self.primary_coord else 1
@@ -1561,7 +1561,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.preview_canvas.create_text(
             ox + 10,
             top_y + (SHEET_HEADER_H - 2) // 2,
-            text=f"Sheet {sheet_idx + 1} of {self.deck.sheet_count}  ({sheet.card_count}/7 cards){foil_txt}",
+            text=f"Sheet {sheet_idx + 1} of {self.deck.sheet_count}  ({sheet.card_count}/{CARDS_PER_SHEET} cards){foil_txt}",
             fill="#fde68a" if sheet.is_foil else "#e4e4e7",
             font=("Segoe UI", 10, "bold"),
             anchor="w",
@@ -1988,7 +1988,7 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             messagebox.showwarning(
                 "Template PDF Required",
                 "Please load your Cricut Template PDF (cricut_template.pdf) first so the app "
-                "can align cards to Cricut's exact 7 boxes and 4 corner sensor marks.",
+                "can align cards to Cricut's exact 6 boxes and 4 corner sensor marks.",
             )
             return
 
