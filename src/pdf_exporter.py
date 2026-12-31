@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw
 
 from .card_processor import (
     BackPlacement,
+    add_edge_bleed_pad,
     compute_back_placement,
     compute_front_rotation_ccw,
     prepare_card_image,
@@ -38,6 +39,7 @@ class ExportResult:
     trimmed_back_count: int
     png_paths: list[Path]
     foil_sheet_numbers: list[int]  # 1-based sheet numbers marked with a FOIL star
+    backs_reversed: bool = False
 
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -149,15 +151,16 @@ def compose_back_sheet(
     dpi = template.dpi
     canvas = Image.new("RGB", (page_w, page_h), (255, 255, 255))
 
-    expand_mm = max(0.0, float(config.back_bleed_expand_mm))
+    expand_mm = max(0.0, float(config.back_bleed_expand_mm)) if config.back_bleed_enabled else 0.0
     expand_px = int(round((expand_mm / MM_PER_INCH) * dpi))
+    bleed_mode = config.back_bleed_mode  # "extend" (border pad, 1:1 art) or "scale"
 
     default_back = config.default_back_path.strip()
     prepared_entries: list[tuple[BackPlacement, Image.Image, int]] = []
     trimmed_backs = 0
 
-    # Cache prepared default back per (w, h, rot) to avoid redundant LANCZOS work on every slot
-    default_back_cache: dict[tuple[int, int, int], Image.Image] = {}
+    # Cache prepared default back per (w, h, rot, exp, mode) to avoid redundant LANCZOS work
+    default_back_cache: dict[tuple[int, int, int, int, str], Image.Image] = {}
 
     for slot, card in zip(template.slots, sheet_cards):
         if card is None or card.is_empty:
@@ -178,39 +181,47 @@ def compose_back_sheet(
             dpi=dpi,
         )
 
-        target_w = placement.w + 2 * expand_px
-        target_h = placement.h + 2 * expand_px
+        if expand_px > 0 and bleed_mode == "extend":
+            render_w = placement.w
+            render_h = placement.h
+        else:
+            render_w = placement.w + 2 * expand_px
+            render_h = placement.h + 2 * expand_px
 
         if is_custom:
             img, was_trimmed = prepare_card_image(
                 image_path=back_path,
-                target_w=target_w,
-                target_h=target_h,
+                target_w=render_w,
+                target_h=render_h,
                 rotation_ccw=placement.rotation_ccw,
                 bleed_mode=card.bleed_mode,
                 global_auto_trim=config.auto_trim_bleed,
                 manual_trim_mm=config.manual_trim_mm,
             )
+            if expand_px > 0 and bleed_mode == "extend":
+                img = add_edge_bleed_pad(img, expand_px)
             if was_trimmed:
                 trimmed_backs += 1
         else:
-            cache_key = (target_w, target_h, placement.rotation_ccw)
+            cache_key = (render_w, render_h, placement.rotation_ccw, expand_px, bleed_mode)
             if cache_key not in default_back_cache:
                 img, _ = prepare_card_image(
                     image_path=back_path,
-                    target_w=target_w,
-                    target_h=target_h,
+                    target_w=render_w,
+                    target_h=render_h,
                     rotation_ccw=placement.rotation_ccw,
                     bleed_mode="auto",
                     global_auto_trim=config.auto_trim_bleed,
                     manual_trim_mm=config.manual_trim_mm,
                 )
+                if expand_px > 0 and bleed_mode == "extend":
+                    img = add_edge_bleed_pad(img, expand_px)
                 default_back_cache[cache_key] = img
             img = default_back_cache[cache_key]
 
         prepared_entries.append((placement, img, expand_px))
 
-    # Pass 1: Paste expanded back images (fills outer bleed + 0.5mm gaps)
+    # Pass 1: Paste expanded back images (fills outer bleed + card gaps)
     for placement, img, exp in prepared_entries:
         canvas.paste(img, (placement.x - exp, placement.y - exp))
 
@@ -244,8 +255,9 @@ def export_sheets_pdfs(
 ) -> ExportResult:
     """Export lossless 600 DPI fronts_600dpi.pdf and backs_600dpi.pdf from independent DeckSheets.
 
-    Supports partial sheets (e.g. a 3-card FOIL sheet followed by 7-card standard sheets).
-    Sheets with is_foil=True get a crisp 5-point star printed in the white space left of Slot 1.
+    Supports partial sheets, back-specific bleed, FOIL star printing, and reversed back-page
+    ordering (config.reverse_backs=True) so a printed front stack can be reloaded directly
+    into the printer without manual page reordering.
     """
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -256,6 +268,7 @@ def export_sheets_pdfs(
 
     num_sheets = len(active_sheets)
     foil_sheet_numbers = [i + 1 for i, s in enumerate(active_sheets) if s.is_foil]
+    reverse_backs = bool(config.reverse_backs)
 
     total_steps = num_sheets * 2 + 2
     step = 0
@@ -264,6 +277,7 @@ def export_sheets_pdfs(
     backs_doc = fitz.open()
 
     png_paths: list[Path] = []
+    back_png_streams: list[bytes] = []
     total_placed = 0
     total_trimmed_fronts = 0
     total_trimmed_backs = 0
@@ -295,12 +309,17 @@ def export_sheets_pdfs(
             back_img, trimmed_b = compose_back_sheet(template, sheet.slots, config)
             total_trimmed_backs += trimmed_b
             back_png = _encode_png_bytes(back_img)
-            _append_lossless_png_stream(backs_doc, back_png)
+            back_png_streams.append(back_png)
             if config.export_pngs:
                 p = out_dir / f"back_page_{sheet_num:02d}{foil_tag}_600dpi.png"
                 back_img.save(p, format="PNG", dpi=(template.dpi, template.dpi))
                 png_paths.append(p)
             step += 1
+
+        # Append back pages in reverse order (Sheet N -> Sheet 1) if reverse_backs is enabled
+        ordered_backs = reversed(back_png_streams) if reverse_backs else back_png_streams
+        for b_png in ordered_backs:
+            _append_lossless_png_stream(backs_doc, b_png)
 
         fronts_pdf = out_dir / "fronts_600dpi.pdf"
         backs_pdf = out_dir / "backs_600dpi.pdf"
@@ -330,6 +349,7 @@ def export_sheets_pdfs(
         trimmed_back_count=total_trimmed_backs,
         png_paths=png_paths,
         foil_sheet_numbers=foil_sheet_numbers,
+        backs_reversed=reverse_backs,
     )
 
 

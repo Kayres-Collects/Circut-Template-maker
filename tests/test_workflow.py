@@ -278,3 +278,66 @@ def test_feature6_end_to_end_export_and_preview_and_config(tmp_path: Path) -> No
             base = fdoc.extract_image(xref) if page.parent is fdoc else bdoc.extract_image(xref)
             assert base["width"] == 5100
             assert base["height"] == 6600
+
+
+def test_back_side_bleed_and_reverse_page_order(tmp_path: Path) -> None:
+    """Verify back-side edge-extend bleed toggle and reverse page ordering (Page N -> 1) in backs_600dpi.pdf."""
+    pdf_path = _create_synthetic_cricut_template_pdf(tmp_path / "cricut_template.pdf")
+    tpl = load_cricut_template(pdf_path, dpi=600)
+
+    front_card = _make_quadrant_card(tmp_path / "front.png")
+    green_back = tmp_path / "green_back.png"
+    blue_back = tmp_path / "blue_back.png"
+    Image.new("RGB", (745, 1040), (20, 200, 30)).save(green_back)
+    Image.new("RGB", (745, 1040), (25, 40, 220)).save(blue_back)
+
+    # Sheet 1: 6 cards with green default back; Sheet 2: 1 card with blue custom back
+    deck = [CardItem(image_path=str(front_card)) for _ in range(6)] + [
+        CardItem(image_path=str(front_card), custom_back_path=str(blue_back))
+    ]
+
+    # 1) Back bleed ENABLED (extend 1.5 mm) + reverse_backs=True
+    cfg_on = AppConfig(
+        default_back_path=str(green_back),
+        flip_mode="short_edge",
+        back_bleed_enabled=True,
+        back_bleed_expand_mm=1.5,
+        back_bleed_mode="extend",
+        reverse_backs=True,
+    )
+    res = export_deck_pdfs(tpl, deck, cfg_on, tmp_path / "out_rev")
+    assert res.backs_reversed is True
+    assert res.page_count == 2
+
+    slot0 = tpl.slots[0]
+    bp0 = compute_back_placement(slot0, tpl.page_width, tpl.page_height, flip_mode="short_edge")
+
+    with fitz.open(str(res.backs_pdf)) as bdoc:
+        assert len(bdoc) == 2
+        # Page 1 of backs_600dpi.pdf must be Sheet 2 (BLUE back) when reversed!
+        p1_bytes = bdoc.extract_image(bdoc[0].get_images(full=True)[0][0])["image"]
+        p2_bytes = bdoc.extract_image(bdoc[1].get_images(full=True)[0][0])["image"]
+        import io as _io
+
+        with Image.open(_io.BytesIO(p1_bytes)) as b_p1, Image.open(_io.BytesIO(p2_bytes)) as b_p2:
+            # Center of Slot 0's mirrored back on Page 1 is BLUE (Sheet 2)
+            px1 = b_p1.getpixel((bp0.x + 100, bp0.y + 100))
+            assert px1[2] > 180 and px1[1] < 80
+            # Edge-extend bleed 10px OUTSIDE the left cut edge is ALSO BLUE!
+            bleed_px = b_p1.getpixel((bp0.x - 10, bp0.y + 100))
+            assert bleed_px[2] > 180 and bleed_px[1] < 80
+
+            # Page 2 of backs_600dpi.pdf must be Sheet 1 (GREEN back)!
+            px2 = b_p2.getpixel((bp0.x + 100, bp0.y + 100))
+            assert px2[1] > 170 and px2[2] < 80
+
+    # 2) Back bleed DISABLED -> 10px outside left cut edge must stay pure white
+    cfg_off = AppConfig(
+        default_back_path=str(green_back),
+        flip_mode="short_edge",
+        back_bleed_enabled=False,
+        back_bleed_expand_mm=2.0,
+    )
+    back_img_off, _ = compose_back_sheet(tpl, deck[:6], cfg_off)
+    assert back_img_off.getpixel((bp0.x - 10, bp0.y + 100)) == (255, 255, 255)
+

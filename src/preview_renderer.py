@@ -9,6 +9,7 @@ from typing import Literal, Optional, Sequence
 from PIL import Image, ImageDraw, ImageFont
 
 from .card_processor import (
+    add_edge_bleed_pad,
     apply_bleed_trim,
     compute_back_placement,
     compute_front_rotation_ccw,
@@ -217,8 +218,13 @@ def render_sheet_preview(
     badge_font = _load_font(max(10, int(round(ph * 0.015))))
     slot_font = _load_font(max(10, int(round(ph * 0.014))))
 
-    expand_mm = max(0.0, float(config.back_bleed_expand_mm)) if side == "back" else 0.0
+    expand_mm = (
+        max(0.0, float(config.back_bleed_expand_mm))
+        if (side == "back" and config.back_bleed_enabled)
+        else 0.0
+    )
     expand_px_preview = int(round((expand_mm / MM_PER_INCH) * dpi * scale))
+    use_edge_extend = side == "back" and expand_px_preview > 0 and config.back_bleed_mode == "extend"
 
     slot_rects_preview: list[tuple[int, int, int, int, int, int, Optional[Image.Image]]] = []
 
@@ -260,15 +266,19 @@ def render_sheet_preview(
         rendered_card: Optional[Image.Image] = None
         if img_path:
             bmode: BleedMode = card.bleed_mode if (card and (side == "front" or card.is_dfc)) else "auto"
+            render_w = rw if use_edge_extend else (rw + 2 * expand_px_preview)
+            render_h = rh if use_edge_extend else (rh + 2 * expand_px_preview)
             rendered_card = cache.get_rendered_card(
                 path=img_path,
-                target_w=rw + 2 * expand_px_preview,
-                target_h=rh + 2 * expand_px_preview,
+                target_w=render_w,
+                target_h=render_h,
                 rotation_ccw=rot,
                 bleed_mode=bmode,
                 global_auto_trim=config.auto_trim_bleed,
                 manual_trim_mm=config.manual_trim_mm,
             )
+            if rendered_card is not None and use_edge_extend:
+                rendered_card = add_edge_bleed_pad(rendered_card, expand_px_preview)
 
         slot_rects_preview.append((slot.index, rx, ry, rw, rh, expand_px_preview, rendered_card))
 

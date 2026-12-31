@@ -691,12 +691,37 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         ent_ny.bind("<FocusOut>", lambda _e: self._on_settings_changed())
         ent_ny.bind("<Return>", lambda _e: self._on_settings_changed())
 
-        ctk.CTkLabel(align, text="Back Bleed Expand (mm):").grid(row=5, column=0, sticky="w", padx=10, pady=3)
+        self.var_back_bleed_enabled = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            align,
+            text="Enable Back-Side Bleed",
+            variable=self.var_back_bleed_enabled,
+            command=self._on_settings_changed,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 2))
+
+        ctk.CTkLabel(align, text="Back Bleed (mm):").grid(row=6, column=0, sticky="w", padx=10, pady=3)
         self.var_back_expand = tk.StringVar(value="1.0")
         ent_exp = ctk.CTkEntry(align, textvariable=self.var_back_expand, width=90)
-        ent_exp.grid(row=5, column=1, sticky="e", padx=10, pady=3)
+        ent_exp.grid(row=6, column=1, sticky="e", padx=10, pady=3)
         ent_exp.bind("<FocusOut>", lambda _e: self._on_settings_changed())
         ent_exp.bind("<Return>", lambda _e: self._on_settings_changed())
+
+        ctk.CTkLabel(align, text="Back Bleed Style:").grid(row=7, column=0, sticky="w", padx=10, pady=3)
+        self.seg_back_bleed_mode = ctk.CTkSegmentedButton(
+            align,
+            values=["Edge Extend", "Scale"],
+            command=lambda _v: self._on_settings_changed(),
+        )
+        self.seg_back_bleed_mode.set("Edge Extend")
+        self.seg_back_bleed_mode.grid(row=7, column=1, sticky="e", padx=10, pady=3)
+
+        self.var_reverse_backs = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            align,
+            text="Reverse Back Pages (Last → First)",
+            variable=self.var_reverse_backs,
+            command=self._on_settings_changed,
+        ).grid(row=8, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 4))
 
         self.var_auto_trim = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(
@@ -704,12 +729,12 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             text="Auto-Trim Baked-In Bleed (MPC > 0.725)",
             variable=self.var_auto_trim,
             command=self._on_settings_changed,
-        ).grid(row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 4))
+        ).grid(row=9, column=0, columnspan=2, sticky="w", padx=10, pady=(6, 4))
 
-        ctk.CTkLabel(align, text="Manual Trim Override (mm):").grid(row=7, column=0, sticky="w", padx=10, pady=(3, 10))
+        ctk.CTkLabel(align, text="Manual Trim Override (mm):").grid(row=10, column=0, sticky="w", padx=10, pady=(3, 10))
         self.var_manual_trim = tk.StringVar(value="0.0")
         ent_mt = ctk.CTkEntry(align, textvariable=self.var_manual_trim, width=90)
-        ent_mt.grid(row=7, column=1, sticky="e", padx=10, pady=(3, 10))
+        ent_mt.grid(row=10, column=1, sticky="e", padx=10, pady=(3, 10))
         ent_mt.bind("<FocusOut>", lambda _e: self._on_settings_changed())
         ent_mt.bind("<Return>", lambda _e: self._on_settings_changed())
 
@@ -773,7 +798,10 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.var_flip_mode.set(self.config.flip_mode)
         self.var_nudge_x.set(f"{self.config.back_x_offset_mm:.2f}")
         self.var_nudge_y.set(f"{self.config.back_y_offset_mm:.2f}")
+        self.var_back_bleed_enabled.set(bool(self.config.back_bleed_enabled))
         self.var_back_expand.set(f"{self.config.back_bleed_expand_mm:.2f}")
+        self.seg_back_bleed_mode.set("Scale" if self.config.back_bleed_mode == "scale" else "Edge Extend")
+        self.var_reverse_backs.set(bool(self.config.reverse_backs))
         self.var_auto_trim.set(bool(self.config.auto_trim_bleed))
         self.var_manual_trim.set(f"{self.config.manual_trim_mm:.2f}")
         self.var_export_pngs.set(bool(self.config.export_pngs))
@@ -792,9 +820,12 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
         self.config.flip_mode = "long_edge" if self.var_flip_mode.get() == "long_edge" else "short_edge"
         self.config.back_x_offset_mm = _safe_float(self.var_nudge_x, self.config.back_x_offset_mm)
         self.config.back_y_offset_mm = _safe_float(self.var_nudge_y, self.config.back_y_offset_mm)
+        self.config.back_bleed_enabled = bool(self.var_back_bleed_enabled.get())
         self.config.back_bleed_expand_mm = max(
             0.0, _safe_float(self.var_back_expand, self.config.back_bleed_expand_mm)
         )
+        self.config.back_bleed_mode = "scale" if self.seg_back_bleed_mode.get() == "Scale" else "extend"
+        self.config.reverse_backs = bool(self.var_reverse_backs.get())
         self.config.auto_trim_bleed = bool(self.var_auto_trim.get())
         self.config.manual_trim_mm = max(
             0.0, _safe_float(self.var_manual_trim, self.config.manual_trim_mm)
@@ -1483,7 +1514,9 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             self.config.flip_mode,
             self.config.back_x_offset_mm,
             self.config.back_y_offset_mm,
+            self.config.back_bleed_enabled,
             self.config.back_bleed_expand_mm,
+            self.config.back_bleed_mode,
             self.config.auto_trim_bleed,
             self.config.manual_trim_mm,
             self.config.card_width_mm,
@@ -2046,11 +2079,12 @@ class ProxyStudioApp(*_BaseApp):  # type: ignore[misc]
             nums = ", ".join(str(n) for n in res.foil_sheet_numbers)
             foil_note = f"\n★ FOIL Star printed on Sheet(s): {nums}"
 
+        rev_note = f" (Reversed: Page {res.page_count} → 1)" if (res.backs_reversed and res.page_count > 1) else ""
         messagebox.showinfo(
             "600 DPI Export Complete",
             f"Exported {res.page_count} sheet(s) ({res.total_cards_placed} cards) at 600 DPI:\n\n"
             f"Fronts PDF: {res.fronts_pdf.name}\n"
-            f"Backs PDF:  {res.backs_pdf.name}{foil_note}{png_note}\n\n"
+            f"Backs PDF:  {res.backs_pdf.name}{rev_note}{foil_note}{png_note}\n\n"
             f"Auto-trimmed fronts: {res.trimmed_front_count} | custom backs: {res.trimmed_back_count}\n"
             f"Output folder:\n{res.fronts_pdf.parent}",
         )

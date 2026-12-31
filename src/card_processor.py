@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import cv2
+import numpy as np
 from PIL import Image, ImageOps
 
 from .config import FlipMode
@@ -168,6 +170,26 @@ def prepare_card_image(
         img = img.rotate(rot, expand=True)
     resized = img.resize((max(1, target_w), max(1, target_h)), Image.Resampling.LANCZOS)
     return resized, was_trimmed
+
+
+def add_edge_bleed_pad(img: Image.Image, pad_px: int) -> Image.Image:
+    """Extend the outer edge pixels of an RGB image outward by pad_px on all 4 sides.
+
+    Keeps the card artwork strictly 1:1 inside its cut box while adding a seamless
+    bleed border around the outside so printer feed tolerances never expose white paper.
+    """
+    if pad_px <= 0:
+        return img
+    arr = np.asarray(img, dtype=np.uint8)
+    padded = cv2.copyMakeBorder(
+        arr,
+        top=pad_px,
+        bottom=pad_px,
+        left=pad_px,
+        right=pad_px,
+        borderType=cv2.BORDER_REPLICATE,
+    )
+    return Image.fromarray(padded, mode="RGB")
 
 
 def compute_front_rotation_ccw(slot: DetectedSlot) -> int:
